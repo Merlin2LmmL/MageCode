@@ -1,1 +1,3 @@
-//! Editor core: everything that works without a terminal.
+mod buffer;
+
+pub use buffer::Buffer;
