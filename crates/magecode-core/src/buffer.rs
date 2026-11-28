@@ -1,8 +1,15 @@
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
 use ropey::Rope;
 
 /// A text file being edited, together with its cursor.
 pub struct Buffer {
     rope: Rope,
+    path: Option<PathBuf>,
     /// Position in chars from the start of the text.
     cursor: usize,
     /// Column that up/down try to return to after passing shorter lines.
@@ -14,10 +21,61 @@ impl Buffer {
     pub fn from_text(text: &str) -> Self {
         Buffer {
             rope: Rope::from_str(text),
+            path: None,
             cursor: 0,
             wanted_col: None,
             modified: false,
         }
+    }
+
+    /// Opens `path`. A file that does not exist yet starts out empty and is
+    /// only created on the first save.
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot open {}", path.display()));
+            }
+        };
+        let mut buffer = Self::from_text(&text);
+        buffer.path = Some(path.to_path_buf());
+        Ok(buffer)
+    }
+
+    /// Writes to a temporary file first and renames it over the target, so a
+    /// failed save never leaves a half-written file behind.
+    pub fn save(&mut self) -> anyhow::Result<()> {
+        let path = self.path.as_deref().context("buffer has no file name")?;
+        // Follow symlinks so the link survives and its target gets written.
+        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let existing = fs::metadata(&target).ok().map(|m| m.permissions());
+        if existing.as_ref().is_some_and(|p| p.readonly()) {
+            bail!("file is read-only");
+        }
+        let dir = match target.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+
+        let mut temp = tempfile::Builder::new()
+            // Narrowed by the umask, like any newly created file.
+            .permissions(fs::Permissions::from_mode(0o666))
+            .tempfile_in(dir)?;
+        self.rope.write_to(&mut temp)?;
+        temp.flush()?;
+        if let Some(permissions) = existing {
+            temp.as_file().set_permissions(permissions)?;
+        }
+        temp.as_file().sync_all()?;
+        temp.persist(&target)?;
+
+        self.modified = false;
+        Ok(())
+    }
+
+    pub fn path(&self) -> Option<&PathBuf> {
+        self.path.as_ref()
     }
 
     pub fn text(&self) -> String {
@@ -172,6 +230,8 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
     fn at(text: &str, line: usize, col: usize) -> Buffer {
         let mut b = Buffer::from_text(text);
@@ -271,5 +331,87 @@ mod tests {
         b.insert_text("a\rb\r\nc");
         assert_eq!(b.text(), "a\nb\nc");
         assert_eq!(b.cursor(), (2, 1));
+    }
+
+    #[test]
+    fn opening_a_missing_file_gives_an_empty_buffer_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.txt");
+        let b = Buffer::open(&path).unwrap();
+        assert_eq!(b.text(), "");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn open_edit_save_writes_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "world").unwrap();
+        let mut b = Buffer::open(&path).unwrap();
+        b.insert_text("hello ");
+        b.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello world");
+        assert!(!b.is_modified());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn saving_keeps_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.sh");
+        fs::write(&path, "x").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut b = Buffer::open(&path).unwrap();
+        b.insert_char('y');
+        b.save().unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[test]
+    fn new_files_get_the_same_permissions_as_any_other_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let normal = dir.path().join("normal");
+        fs::write(&normal, "").unwrap();
+        let path = dir.path().join("new.txt");
+        Buffer::open(&path).unwrap().save().unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode();
+        assert_eq!(mode(&path), mode(&normal));
+    }
+
+    #[test]
+    fn saving_through_a_symlink_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let link = dir.path().join("link.txt");
+        fs::write(&target, "x").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut b = Buffer::open(&link).unwrap();
+        b.insert_char('y');
+        b.save().unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "yx");
+    }
+
+    #[test]
+    fn read_only_files_are_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ro.txt");
+        fs::write(&path, "x").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let mut b = Buffer::open(&path).unwrap();
+        b.insert_char('y');
+        assert!(b.save().is_err());
+        assert!(b.is_modified());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "x");
+    }
+
+    #[test]
+    fn non_utf8_files_and_directories_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bin");
+        fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(Buffer::open(&path).is_err());
+        assert!(Buffer::open(dir.path()).is_err());
     }
 }
