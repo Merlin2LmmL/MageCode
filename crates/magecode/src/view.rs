@@ -15,6 +15,14 @@ fn cell(c: char, at: usize) -> (Option<char>, usize) {
     }
 }
 
+/// Columns taken by the line numbers, including the blank after them. Zero when
+/// the screen is too narrow to also show text.
+pub fn gutter_width(line_count: usize, screen_width: u16) -> u16 {
+    // At least three digits, so the text doesn't shift while a file is small.
+    let width = line_count.to_string().len().max(3) as u16 + 1;
+    if width < screen_width { width } else { 0 }
+}
+
 /// The screen column where the char at index `col` of `line` starts.
 pub fn screen_col(line: &str, col: usize) -> usize {
     line.chars().take(col).fold(0, |at, c| at + cell(c, at).1)

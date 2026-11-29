@@ -81,7 +81,8 @@ impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
         let text_height = area.height.saturating_sub(BOTTOM_ROWS);
-        let width = usize::from(area.width);
+        let gutter = view::gutter_width(self.buffer.line_count(), area.width);
+        let width = usize::from(area.width - gutter);
         self.page_height = usize::from(text_height).max(1);
 
         let (line, col) = self.buffer.cursor();
@@ -93,7 +94,12 @@ impl App {
         let visible = self.scroll_line..self.buffer.line_count();
         for (y, index) in (0..text_height).zip(visible) {
             let row = view::visible_part(&self.buffer.line(index), self.scroll_col, width);
-            screen.set_string(0, y, row, Style::new());
+            screen.set_string(gutter, y, row, Style::new());
+            if gutter > 0 {
+                let digits = usize::from(gutter) - 1;
+                let number = format!("{:>digits$}", index + 1);
+                screen.set_string(0, y, number, Style::new().dim());
+            }
         }
 
         if area.height >= BOTTOM_ROWS {
@@ -103,17 +109,23 @@ impl App {
                 0,
                 status.y,
                 self.status_text(line, col),
-                width,
+                usize::from(area.width),
                 Style::new().reversed(),
             );
             let message = self.message.as_deref().unwrap_or(HELP);
-            screen.set_stringn(0, status.y + 1, message, width, Style::new());
+            screen.set_stringn(
+                0,
+                status.y + 1,
+                message,
+                usize::from(area.width),
+                Style::new(),
+            );
         }
 
         if text_height > 0 {
             // Both offsets are smaller than the area, so they fit in a u16.
             frame.set_cursor_position((
-                (screen_col - self.scroll_col) as u16,
+                gutter + (screen_col - self.scroll_col) as u16,
                 (line - self.scroll_line) as u16,
             ));
         }
@@ -191,8 +203,8 @@ mod tests {
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Right);
         let (rows, cursor) = screen(&mut app, 60, 4);
-        assert_eq!(rows[..2], ["one", "two"]);
-        assert_eq!(cursor, (1, 1));
+        assert_eq!(rows[..2], ["  1 one", "  2 two"]);
+        assert_eq!(cursor, (5, 1));
     }
 
     #[test]
@@ -219,15 +231,15 @@ mod tests {
         let mut app = app("\t日x");
         press(&mut app, KeyCode::End);
         let (rows, cursor) = screen(&mut app, 60, 3);
-        assert!(rows[0].starts_with("    日"));
-        assert_eq!(cursor, (7, 0));
+        assert!(rows[0].starts_with("  1     日"));
+        assert_eq!(cursor, (11, 0));
     }
 
     #[test]
     fn control_characters_never_reach_the_terminal() {
         let mut app = app("a\u{1b}[2Jb");
         let (rows, _) = screen(&mut app, 60, 3);
-        assert_eq!(rows[0], "a\u{fffd}[2Jb");
+        assert_eq!(rows[0], "  1 a\u{fffd}[2Jb");
     }
 
     #[test]
@@ -237,23 +249,23 @@ mod tests {
             press(&mut app, KeyCode::Down);
         }
         let (rows, cursor) = screen(&mut app, 60, 4);
-        assert_eq!(rows[..2], ["4", "5"]);
-        assert_eq!(cursor, (0, 1));
+        assert_eq!(rows[..2], ["  5 4", "  6 5"]);
+        assert_eq!(cursor, (4, 1));
         for _ in 0..5 {
             press(&mut app, KeyCode::Up);
         }
         let (rows, cursor) = screen(&mut app, 60, 4);
-        assert_eq!(rows[..2], ["0", "1"]);
-        assert_eq!(cursor, (0, 0));
+        assert_eq!(rows[..2], ["  1 0", "  2 1"]);
+        assert_eq!(cursor, (4, 0));
     }
 
     #[test]
     fn scrolls_sideways_on_long_lines() {
         let mut app = app("abcdefghij");
         press(&mut app, KeyCode::End);
-        let (rows, cursor) = screen(&mut app, 5, 3);
-        assert_eq!(rows[0], "ghij");
-        assert_eq!(cursor, (4, 0));
+        let (rows, cursor) = screen(&mut app, 9, 3);
+        assert_eq!(rows[0], "  1 ghij");
+        assert_eq!(cursor, (8, 0));
     }
 
     #[test]
@@ -313,6 +325,22 @@ mod tests {
         let mut app = app("");
         ctrl(&mut app, 's');
         assert!(screen(&mut app, 80, 4).0[3].contains("Save failed"));
+    }
+
+    #[test]
+    fn the_gutter_grows_with_the_number_of_lines() {
+        let mut app = app(&"x\n".repeat(1000));
+        let (rows, cursor) = screen(&mut app, 20, 4);
+        assert_eq!(rows[0], "   1 x");
+        assert_eq!(cursor, (5, 0));
+    }
+
+    #[test]
+    fn the_gutter_is_dropped_when_there_is_no_room_for_text() {
+        let mut app = app("abc");
+        let (rows, cursor) = screen(&mut app, 4, 3);
+        assert_eq!(rows[0], "abc");
+        assert_eq!(cursor, (0, 0));
     }
 
     #[test]
