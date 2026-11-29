@@ -1,3 +1,7 @@
+use std::fs;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+
 use magecode_core::{Buffer, Code, Command, Key, Keymap, Lookup};
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyEvent;
@@ -24,6 +28,9 @@ pub struct App {
     pub buffer: Buffer,
     pub keymap: Keymap,
     pub clipboard: Box<dyn Clipboard>,
+    /// What is wrong with the keymap file.
+    pub problems: Vec<String>,
+    keymap_file: Option<PathBuf>,
     pub should_quit: bool,
     /// Replaces the key help until the next key press.
     message: Option<String>,
@@ -44,6 +51,8 @@ impl App {
             buffer,
             keymap: Keymap::default(),
             clipboard: Box::new(SystemClipboard::offline()),
+            problems: Vec::new(),
+            keymap_file: None,
             should_quit: false,
             message: None,
             quit_armed: false,
@@ -102,6 +111,41 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Takes shortcuts from `path`, now and every time it is saved from here.
+    pub fn use_keymap_file(&mut self, path: PathBuf) {
+        self.keymap_file = Some(path);
+        self.load_keymap();
+    }
+
+    fn load_keymap(&mut self) {
+        let Some(path) = &self.keymap_file else {
+            return;
+        };
+        (self.keymap, self.problems) = match fs::read_to_string(path) {
+            Ok(text) => Keymap::from_config(&text),
+            Err(error) if error.kind() == ErrorKind::NotFound => (Keymap::default(), Vec::new()),
+            Err(error) => (Keymap::default(), vec![error.to_string()]),
+        };
+        if let Some(first) = self.problems.first() {
+            let more = match self.problems.len() - 1 {
+                0 => String::new(),
+                n => format!(" (and {n} more)"),
+            };
+            self.message = Some(format!("keymap.toml: {first}{more}"));
+        }
+    }
+
+    fn is_editing_keymap(&self) -> bool {
+        // Compared by what they point to, as the paths may be written differently.
+        let resolve = |path: &PathBuf| fs::canonicalize(path).ok();
+        match (self.buffer.path(), &self.keymap_file) {
+            (Some(edited), Some(keymap)) => {
+                resolve(edited).is_some_and(|edited| resolve(keymap) == Some(edited))
+            }
+            _ => false,
         }
     }
 
@@ -266,10 +310,14 @@ impl App {
     }
 
     fn save(&mut self) {
-        self.message = Some(match self.buffer.save() {
-            Ok(()) => "Saved".to_string(),
-            Err(error) => format!("Save failed: {error:#}"),
-        });
+        if let Err(error) = self.buffer.save() {
+            self.message = Some(format!("Save failed: {error:#}"));
+        } else if self.is_editing_keymap() {
+            self.message = Some("Saved and applied".to_string());
+            self.load_keymap();
+        } else {
+            self.message = Some("Saved".to_string());
+        }
     }
 
     fn quit(&mut self, confirmed: bool) {
@@ -660,6 +708,48 @@ mod tests {
 
     fn keys(text: &str) -> Vec<Key> {
         magecode_core::parse_sequence(text, Keymap::default().leader).unwrap()
+    }
+
+    #[test]
+    fn the_keymap_file_is_loaded_and_problems_are_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keymap.toml");
+        std::fs::write(&file, "[keys]\n\"f5\" = \"file.save\"\n\"f6\" = \"nope\"\n").unwrap();
+        let mut app = app("");
+        app.use_keymap_file(file);
+        assert_eq!(app.keymap.lookup(&keys("f5")), Lookup::Run(Command::Save));
+        assert!(screen(&mut app, 100, 4).0[3].contains("keymap.toml: \"f6\""));
+    }
+
+    #[test]
+    fn a_missing_keymap_file_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app("");
+        app.use_keymap_file(dir.path().join("keymap.toml"));
+        assert!(app.problems.is_empty());
+        assert!(screen(&mut app, 80, 4).0[3].contains("Ctrl+S Save"));
+    }
+
+    #[test]
+    fn saving_the_keymap_file_applies_it_right_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keymap.toml");
+        let mut app = App::new(Buffer::open(&file).unwrap());
+        app.use_keymap_file(file);
+        app.paste("[keys]\n\"f5\" = \"edit.undo\"\n");
+        ctrl(&mut app, 's');
+        assert_eq!(app.keymap.lookup(&keys("f5")), Lookup::Run(Command::Undo));
+        assert!(screen(&mut app, 80, 4).0[3].contains("Saved and applied"));
+    }
+
+    #[test]
+    fn saving_other_files_leaves_the_keymap_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(Buffer::open(&dir.path().join("other.toml")).unwrap());
+        app.use_keymap_file(dir.path().join("keymap.toml"));
+        app.keymap.bind(keys("f5"), Command::Undo);
+        ctrl(&mut app, 's');
+        assert_eq!(app.keymap.lookup(&keys("f5")), Lookup::Run(Command::Undo));
     }
 
     #[test]

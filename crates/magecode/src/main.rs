@@ -1,13 +1,16 @@
 mod app;
 mod clipboard;
+mod config;
 mod input;
 mod view;
 
+use std::ffi::OsString;
 use std::io::stdout;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use magecode_core::Buffer;
+use anyhow::Context;
+use magecode_core::{Buffer, Keymap};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
@@ -17,7 +20,8 @@ use ratatui::crossterm::execute;
 use app::App;
 use clipboard::SystemClipboard;
 
-const USAGE: &str = "Usage: magecode <file>";
+const USAGE: &str = "Usage: magecode <file>
+       magecode --keymap    edit your shortcuts";
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -30,19 +34,35 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Open before taking over the terminal, so errors print normally.
-    let opened = Buffer::open(&PathBuf::from(first)).and_then(|buffer| {
-        let mut app = App::new(buffer);
-        app.clipboard = Box::new(SystemClipboard::connect());
-        edit(app)
-    });
-    match opened {
+    match open(first).and_then(edit) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("magecode: {error:#}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Prepares the editor before it takes over the terminal, so that errors print
+/// normally.
+fn open(argument: OsString) -> anyhow::Result<App> {
+    let keymap_file = config::keymap_file();
+    let path = if argument == "--keymap" {
+        let path = keymap_file
+            .clone()
+            .context("there is no config folder to put the keymap in")?;
+        config::create_if_missing(&path, &Keymap::template())?;
+        path
+    } else {
+        PathBuf::from(argument)
+    };
+
+    let mut app = App::new(Buffer::open(&path)?);
+    app.clipboard = Box::new(SystemClipboard::connect());
+    if let Some(keymap_file) = keymap_file {
+        app.use_keymap_file(keymap_file);
+    }
+    Ok(app)
 }
 
 fn edit(app: App) -> anyhow::Result<()> {

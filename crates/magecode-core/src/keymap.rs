@@ -3,6 +3,7 @@
 use std::fmt;
 
 use anyhow::{Context, bail};
+use toml::{Table, Value};
 
 use crate::Command;
 
@@ -218,21 +219,132 @@ const DEFAULT_BINDINGS: &[(&str, Command)] = &[
 
 impl Default for Keymap {
     fn default() -> Self {
-        let mut map = Keymap::empty();
-        for &(text, command) in DEFAULT_BINDINGS {
-            let keys = parse_sequence(text, map.leader).expect("default shortcuts are valid");
-            map.bind(keys, command);
-        }
-        map
+        Keymap::with_defaults(default_leader())
     }
 }
+
+fn default_leader() -> Key {
+    Key::ctrl(' ')
+}
+
+/// Whether pressing `key` is how one types a character.
+fn types_text(key: Key) -> bool {
+    matches!(key.code, Code::Char(_)) && !key.ctrl && !key.alt
+}
+
+fn parse_leader(value: &Value) -> anyhow::Result<Key> {
+    let key = Key::parse(value.as_str().context("expected a key in quotes")?)?;
+    if types_text(key) {
+        bail!("a plain character would stop you from typing it");
+    }
+    Ok(key)
+}
+
+const TEMPLATE_INTRO: &str = r##"# MageCode keymap. Saving this file in MageCode applies it right away.
+# Everything here is added on top of the default shortcuts.
+
+# The key that "<leader>" stands for.
+# leader = "ctrl+space"
+
+[keys]
+# "ctrl+k ctrl+s" = "file.save"   # two keys, one after the other
+# "<leader> h" = "cursor.left"
+# "alt+j" = "cursor.down"
+# "ctrl+y" = "none"               # removes a shortcut
+
+# Commands:
+"##;
 
 impl Keymap {
     pub fn empty() -> Keymap {
         Keymap {
-            leader: Key::ctrl(' '),
+            leader: default_leader(),
             bindings: Vec::new(),
         }
+    }
+
+    /// The defaults with a keymap file applied on top. Whatever is wrong with
+    /// the file is described in the second value; everything else still counts.
+    pub fn from_config(text: &str) -> (Keymap, Vec<String>) {
+        let mut problems = Vec::new();
+        let config: Table = match text.parse() {
+            Ok(config) => config,
+            Err(error) => {
+                let error = error.to_string();
+                let first_line = error.lines().next().unwrap_or("invalid file");
+                return (Keymap::default(), vec![first_line.to_string()]);
+            }
+        };
+
+        let mut leader = default_leader();
+        if let Some(value) = config.get("leader") {
+            match parse_leader(value) {
+                Ok(key) => leader = key,
+                Err(error) => problems.push(format!("leader: {error}")),
+            }
+        }
+
+        let mut map = Keymap::with_defaults(leader);
+        match config.get("keys") {
+            Some(Value::Table(entries)) => {
+                for (shortcut, value) in entries {
+                    if let Err(error) = map.apply(shortcut, value) {
+                        problems.push(format!("\"{shortcut}\": {error}"));
+                    }
+                }
+            }
+            Some(_) => problems.push("\"keys\" must be a [keys] section".to_string()),
+            None => {}
+        }
+        for name in config.keys().filter(|k| *k != "leader" && *k != "keys") {
+            problems.push(format!("unknown setting \"{name}\""));
+        }
+
+        if map.shortcuts(Command::Quit).is_empty() {
+            map.bind(vec![Key::ctrl('q')], Command::Quit);
+            problems.push("nothing was left to quit with, so Ctrl+Q still does".to_string());
+        }
+        (map, problems)
+    }
+
+    /// One line of the `[keys]` section.
+    fn apply(&mut self, shortcut: &str, value: &Value) -> anyhow::Result<()> {
+        let keys = parse_sequence(shortcut, self.leader)?;
+        let name = value
+            .as_str()
+            .context("expected a command name in quotes")?;
+        if name == "none" {
+            self.unbind(&keys);
+            return Ok(());
+        }
+        let command =
+            Command::from_name(name).with_context(|| format!("unknown command \"{name}\""))?;
+        if types_text(keys[0]) {
+            bail!("starting with a plain character would stop you from typing it");
+        }
+        self.bind(keys, command);
+        Ok(())
+    }
+
+    /// A keymap file that changes nothing and explains what can go into it.
+    pub fn template() -> String {
+        let mut text = String::from(TEMPLATE_INTRO);
+        for command in Command::ALL {
+            text.push_str(&format!("#   {:<22} {}\n", command.name(), command.title()));
+        }
+        text
+    }
+
+    fn with_defaults(leader: Key) -> Keymap {
+        let mut map = Keymap {
+            leader,
+            bindings: Vec::new(),
+        };
+        for &(text, command) in DEFAULT_BINDINGS {
+            let keys = parse_sequence(text, leader).expect("default shortcuts are valid");
+            map.bind(keys, command);
+        }
+        map
     }
 
     /// Binds `keys`, replacing every binding they would be ambiguous with.
@@ -429,6 +541,75 @@ mod tests {
         let map = Keymap::default();
         assert_eq!(map.shortcut(Command::Save).as_deref(), Some("Ctrl+S"));
         assert_eq!(Keymap::empty().shortcut(Command::Save), None);
+    }
+
+    #[test]
+    fn a_config_file_adds_to_and_overrides_the_defaults() {
+        let (map, problems) = Keymap::from_config(
+            "[keys]\n\"ctrl+k ctrl+s\" = \"file.save\"\n\"ctrl+y\" = \"edit.undo\"\n\"ctrl+z\" = \"none\"\n",
+        );
+        assert_eq!(problems, Vec::<String>::new());
+        assert_eq!(
+            map.lookup(&keys("ctrl+k ctrl+s")),
+            Lookup::Run(Command::Save)
+        );
+        assert_eq!(map.lookup(&keys("ctrl+y")), Lookup::Run(Command::Undo));
+        assert_eq!(map.lookup(&keys("ctrl+z")), Lookup::Nothing);
+        assert_eq!(map.lookup(&keys("ctrl+s")), Lookup::Run(Command::Save));
+    }
+
+    #[test]
+    fn a_new_leader_moves_every_leader_shortcut() {
+        let (map, problems) =
+            Keymap::from_config("leader = \"ctrl+b\"\n[keys]\n\"<leader> z\" = \"edit.undo\"\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(map.lookup(&keys("ctrl+b w")), Lookup::Run(Command::Save));
+        assert_eq!(map.lookup(&keys("ctrl+b z")), Lookup::Run(Command::Undo));
+        assert_eq!(map.lookup(&keys("ctrl+space")), Lookup::Nothing);
+    }
+
+    #[test]
+    fn bad_entries_are_reported_and_the_rest_still_applies() {
+        let (map, problems) = Keymap::from_config(
+            "[keys]\n\"hyper+x\" = \"file.save\"\n\"f2\" = \"file.explode\"\n\"f3\" = 5\n\"f4\" = \"file.save\"\n",
+        );
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems[1].contains("file.explode"));
+        assert_eq!(map.lookup(&keys("f4")), Lookup::Run(Command::Save));
+    }
+
+    #[test]
+    fn shortcuts_that_would_stop_typing_are_refused() {
+        let (map, problems) = Keymap::from_config(
+            "leader = \"x\"\n[keys]\n\"j\" = \"cursor.down\"\n\"g g\" = \"cursor.up\"\n",
+        );
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert_eq!(map.lookup(&keys("j")), Lookup::Nothing);
+        assert_eq!(map.leader, Key::ctrl(' '));
+    }
+
+    #[test]
+    fn there_is_always_a_way_to_quit() {
+        let (map, problems) =
+            Keymap::from_config("[keys]\n\"ctrl+q\" = \"none\"\n\"<leader> q\" = \"none\"\n");
+        assert_eq!(map.lookup(&keys("ctrl+q")), Lookup::Run(Command::Quit));
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn a_file_that_is_not_toml_leaves_the_defaults() {
+        let (map, problems) = Keymap::from_config("[keys\n");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(map.lookup(&keys("ctrl+s")), Lookup::Run(Command::Save));
+    }
+
+    #[test]
+    fn the_template_is_valid_and_changes_nothing() {
+        let template = Keymap::template();
+        let (map, problems) = Keymap::from_config(&template);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(map.bindings, Keymap::default().bindings);
+        assert!(template.contains("select.page_down"));
     }
 
     #[test]
