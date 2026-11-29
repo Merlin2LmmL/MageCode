@@ -1,5 +1,7 @@
 //! Turns lines of the file into what is shown on screen.
 
+use std::ops::Range;
+
 use unicode_width::UnicodeWidthChar;
 
 const TAB_WIDTH: usize = 4;
@@ -26,6 +28,30 @@ pub fn gutter_width(line_count: usize, screen_width: u16) -> u16 {
 /// The screen column where the char at index `col` of `line` starts.
 pub fn screen_col(line: &str, col: usize) -> usize {
     line.chars().take(col).fold(0, |at, c| at + cell(c, at).1)
+}
+
+/// The screen columns of line number `index` that a selection covers. The
+/// selection is given as (line, column) of its start and end.
+pub fn selected_cols(
+    line: &str,
+    index: usize,
+    ((first, from), (last, to)): ((usize, usize), (usize, usize)),
+) -> Option<Range<usize>> {
+    if index < first || index > last {
+        return None;
+    }
+    let start = if index == first {
+        screen_col(line, from)
+    } else {
+        0
+    };
+    let end = if index == last {
+        screen_col(line, to)
+    } else {
+        // One extra cell stands for the selected line break.
+        screen_col(line, line.chars().count()) + 1
+    };
+    Some(start..end)
 }
 
 /// The part of `line` between screen columns `skip` and `skip + width`.

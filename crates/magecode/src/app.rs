@@ -6,7 +6,7 @@ use ratatui::style::Style;
 
 use crate::view;
 
-const HELP: &str = "Ctrl+S Save   Ctrl+Q Quit   Ctrl+Z Undo   Ctrl+Y Redo";
+const HELP: &str = "Ctrl+S Save  Ctrl+Q Quit  Ctrl+Z Undo  Ctrl+Y Redo  Ctrl+A All";
 /// Status bar and message line.
 const BOTTOM_ROWS: u16 = 2;
 
@@ -46,12 +46,22 @@ impl App {
                 KeyCode::Char('s') => self.save(),
                 KeyCode::Char('z') => self.buffer.undo(),
                 KeyCode::Char('y') => self.buffer.redo(),
+                KeyCode::Char('a') => self.buffer.select_all(),
                 KeyCode::Char('q') => self.quit(quit_armed),
                 _ => {}
             }
             return;
         }
         if key.modifiers.contains(KeyModifiers::ALT) {
+            return;
+        }
+
+        if let Some(motion) = motion(key.code, self.page_height) {
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                self.buffer.extend_selection(motion);
+            } else {
+                motion(&mut self.buffer);
+            }
             return;
         }
 
@@ -62,14 +72,6 @@ impl App {
             KeyCode::Enter => buffer.insert_newline(),
             KeyCode::Backspace => buffer.backspace(),
             KeyCode::Delete => buffer.delete(),
-            KeyCode::Left => buffer.move_left(),
-            KeyCode::Right => buffer.move_right(),
-            KeyCode::Up => buffer.move_up(),
-            KeyCode::Down => buffer.move_down(),
-            KeyCode::Home => buffer.move_home(),
-            KeyCode::End => buffer.move_end(),
-            KeyCode::PageUp => (0..self.page_height).for_each(|_| buffer.move_up()),
-            KeyCode::PageDown => (0..self.page_height).for_each(|_| buffer.move_down()),
             _ => {}
         }
     }
@@ -94,9 +96,20 @@ impl App {
 
         let screen = frame.buffer_mut();
         let visible = self.scroll_line..self.buffer.line_count();
+        let selection = self.buffer.selection();
         for (y, index) in (0..text_height).zip(visible) {
-            let row = view::visible_part(&self.buffer.line(index), self.scroll_col, width);
+            let text = self.buffer.line(index);
+            let row = view::visible_part(&text, self.scroll_col, width);
             screen.set_string(gutter, y, row, Style::new());
+            let selected =
+                selection.and_then(|selection| view::selected_cols(&text, index, selection));
+            if let Some(cols) = selected {
+                // Both ends clipped to the part of the line that is on screen.
+                let clip = |col: usize| col.saturating_sub(self.scroll_col).min(width) as u16;
+                let (start, end) = (clip(cols.start), clip(cols.end));
+                let cells = Rect::new(gutter + start, y, end - start, 1);
+                screen.set_style(cells, Style::new().reversed());
+            }
             if gutter > 0 {
                 let digits = usize::from(gutter) - 1;
                 let number = format!("{:>digits$}", index + 1);
@@ -166,11 +179,28 @@ impl App {
     }
 }
 
+/// The cursor movement a key stands for, if it is one.
+fn motion(code: KeyCode, page_height: usize) -> Option<impl Fn(&mut Buffer)> {
+    let (step, times): (fn(&mut Buffer), usize) = match code {
+        KeyCode::Left => (Buffer::move_left, 1),
+        KeyCode::Right => (Buffer::move_right, 1),
+        KeyCode::Up => (Buffer::move_up, 1),
+        KeyCode::Down => (Buffer::move_down, 1),
+        KeyCode::Home => (Buffer::move_home, 1),
+        KeyCode::End => (Buffer::move_end, 1),
+        KeyCode::PageUp => (Buffer::move_up, page_height),
+        KeyCode::PageDown => (Buffer::move_down, page_height),
+        _ => return None,
+    };
+    Some(move |buffer: &mut Buffer| (0..times).for_each(|_| step(buffer)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
 
     fn app(text: &str) -> App {
         App::new(Buffer::from_text(text))
@@ -337,6 +367,68 @@ mod tests {
         assert_eq!(app.buffer.text(), "");
         ctrl(&mut app, 'y');
         assert_eq!(app.buffer.text(), "a");
+    }
+
+    fn shift(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::SHIFT));
+    }
+
+    #[test]
+    fn shift_with_movement_keys_selects() {
+        let mut app = app("abc\ndef");
+        shift(&mut app, KeyCode::Right);
+        shift(&mut app, KeyCode::Down);
+        assert_eq!(app.buffer.selected_text().as_deref(), Some("abc\nd"));
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.buffer.selected_text(), None);
+        shift(&mut app, KeyCode::End);
+        assert_eq!(app.buffer.selected_text().as_deref(), Some("def"));
+    }
+
+    #[test]
+    fn ctrl_a_selects_everything() {
+        let mut app = app("abc\ndef");
+        ctrl(&mut app, 'a');
+        press(&mut app, KeyCode::Char('z'));
+        assert_eq!(app.buffer.text(), "z");
+    }
+
+    /// The screen cells drawn as selected, as (x, y).
+    fn highlighted(app: &mut App, width: u16, height: u16) -> Vec<(u16, u16)> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        // The status bar is reversed too, so only look at the text rows.
+        (0..height - 2)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .filter(|&at| buffer[at].modifier.contains(Modifier::REVERSED))
+            .collect()
+    }
+
+    #[test]
+    fn the_selection_is_highlighted_including_line_breaks() {
+        let mut app = app("ab\ncd");
+        press(&mut app, KeyCode::Right);
+        shift(&mut app, KeyCode::Down);
+        // "b", the line break after it, and "c".
+        assert_eq!(highlighted(&mut app, 20, 4), [(5, 0), (6, 0), (4, 1)]);
+    }
+
+    #[test]
+    fn the_highlight_follows_tabs_and_sideways_scrolling() {
+        let mut tabbed = app("\tx");
+        shift(&mut tabbed, KeyCode::Right);
+        assert_eq!(
+            highlighted(&mut tabbed, 20, 3),
+            [(4, 0), (5, 0), (6, 0), (7, 0)]
+        );
+        let mut long = app("abcdefghij");
+        shift(&mut long, KeyCode::End);
+        // Columns 6 to 9 are visible after the gutter; the cursor follows them.
+        assert_eq!(
+            highlighted(&mut long, 9, 3),
+            [(4, 0), (5, 0), (6, 0), (7, 0)]
+        );
     }
 
     #[test]

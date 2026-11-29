@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{ErrorKind, Write};
+use std::ops::Range;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,8 @@ pub struct Buffer {
     path: Option<PathBuf>,
     /// Position in chars from the start of the text.
     cursor: usize,
+    /// Where the selection started. It runs from here to the cursor.
+    anchor: Option<usize>,
     /// Column that up/down try to return to after passing shorter lines.
     wanted_col: Option<usize>,
     history: History,
@@ -27,6 +30,7 @@ impl Buffer {
             rope: Rope::from_str(text),
             path: None,
             cursor: 0,
+            anchor: None,
             wanted_col: None,
             history: History::default(),
             saved_id: 0,
@@ -100,12 +104,34 @@ impl Buffer {
 
     /// Zero-based (line, column), the column counted in chars.
     pub fn cursor(&self) -> (usize, usize) {
-        let line = self.rope.char_to_line(self.cursor);
-        (line, self.cursor - self.rope.line_to_char(line))
+        self.line_col(self.cursor)
     }
 
     pub fn is_modified(&self) -> bool {
         self.history.current_id() != self.saved_id
+    }
+
+    /// The selected text as (line, column) of its start and end.
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let range = self.selected_range()?;
+        Some((self.line_col(range.start), self.line_col(range.end)))
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.selected_range()
+            .map(|range| self.rope.slice(range).to_string())
+    }
+
+    /// Runs cursor movements while keeping the text they pass over selected.
+    pub fn extend_selection(&mut self, motion: impl FnOnce(&mut Self)) {
+        let anchor = self.anchor.take().unwrap_or(self.cursor);
+        motion(self);
+        self.anchor = Some(anchor);
+    }
+
+    pub fn select_all(&mut self) {
+        self.jump_to(self.rope.len_chars());
+        self.anchor = Some(0);
     }
 
     pub fn insert_char(&mut self, c: char) {
@@ -123,13 +149,17 @@ impl Buffer {
     }
 
     pub fn backspace(&mut self) {
-        let start = self.position_left();
-        self.replace(start, self.cursor, "", Kind::Backspace);
+        if !self.delete_selection() {
+            let start = self.position_left();
+            self.replace(start, self.cursor, "", Kind::Backspace);
+        }
     }
 
     pub fn delete(&mut self) {
-        let end = self.position_right();
-        self.replace(self.cursor, end, "", Kind::Delete);
+        if !self.delete_selection() {
+            let end = self.position_right();
+            self.replace(self.cursor, end, "", Kind::Delete);
+        }
     }
 
     pub fn undo(&mut self) {
@@ -138,6 +168,7 @@ impl Buffer {
             self.rope.remove(step.at..end);
             self.rope.insert(step.at, &step.removed);
             self.cursor = step.cursor_before;
+            self.anchor = None;
             self.wanted_col = None;
         }
     }
@@ -148,19 +179,30 @@ impl Buffer {
             self.rope.remove(step.at..end);
             self.rope.insert(step.at, &step.inserted);
             self.cursor = step.cursor_after;
+            self.anchor = None;
             self.wanted_col = None;
         }
     }
 
+    /// With a selection, left and right go to its start or end.
     pub fn move_left(&mut self) {
-        self.jump_to(self.position_left());
+        let target = match self.selected_range() {
+            Some(range) => range.start,
+            None => self.position_left(),
+        };
+        self.jump_to(target);
     }
 
     pub fn move_right(&mut self) {
-        self.jump_to(self.position_right());
+        let target = match self.selected_range() {
+            Some(range) => range.end,
+            None => self.position_right(),
+        };
+        self.jump_to(target);
     }
 
     pub fn move_up(&mut self) {
+        self.anchor = None;
         let (line, _) = self.cursor();
         if line > 0 {
             self.move_to_line(line - 1);
@@ -168,6 +210,7 @@ impl Buffer {
     }
 
     pub fn move_down(&mut self) {
+        self.anchor = None;
         let (line, _) = self.cursor();
         if line + 1 < self.line_count() {
             self.move_to_line(line + 1);
@@ -187,6 +230,7 @@ impl Buffer {
     /// A cursor movement other than up or down.
     fn jump_to(&mut self, position: usize) {
         self.cursor = position;
+        self.anchor = None;
         self.wanted_col = None;
         self.history.close_step();
     }
@@ -247,8 +291,29 @@ impl Buffer {
         }
     }
 
+    /// Inserts at the cursor, or in place of the selection.
     fn insert(&mut self, text: &str, kind: Kind) {
-        self.replace(self.cursor, self.cursor, text, kind);
+        let range = self.selected_range().unwrap_or(self.cursor..self.cursor);
+        self.replace(range.start, range.end, text, kind);
+    }
+
+    /// Returns false if nothing is selected.
+    fn delete_selection(&mut self) -> bool {
+        let range = self.selected_range();
+        if let Some(range) = &range {
+            self.replace(range.start, range.end, "", Kind::Other);
+        }
+        range.is_some()
+    }
+
+    fn selected_range(&self) -> Option<Range<usize>> {
+        let anchor = self.anchor?;
+        (anchor != self.cursor).then(|| anchor.min(self.cursor)..anchor.max(self.cursor))
+    }
+
+    fn line_col(&self, position: usize) -> (usize, usize) {
+        let line = self.rope.char_to_line(position);
+        (line, position - self.rope.line_to_char(line))
     }
 
     /// The only way the text changes, apart from undo and redo. Leaves the
@@ -262,6 +327,7 @@ impl Buffer {
         self.rope.insert(start, text);
         let cursor_before = self.cursor;
         self.cursor = start + text.chars().count();
+        self.anchor = None;
         self.wanted_col = None;
         self.history.record(Step {
             at: start,
@@ -483,6 +549,105 @@ mod tests {
         b.undo();
         b.insert_char('q');
         assert!(b.is_modified());
+    }
+
+    #[test]
+    fn extending_a_movement_selects_text_in_either_direction() {
+        let mut b = at("hello\nworld", 0, 2);
+        b.extend_selection(Buffer::move_down);
+        assert_eq!(b.selected_text().as_deref(), Some("llo\nwo"));
+        assert_eq!(b.selection(), Some(((0, 2), (1, 2))));
+        let mut b = at("abc", 0, 2);
+        b.extend_selection(Buffer::move_left);
+        b.extend_selection(Buffer::move_left);
+        assert_eq!(b.selected_text().as_deref(), Some("ab"));
+        assert_eq!(b.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn going_back_to_the_start_leaves_no_selection() {
+        let mut b = at("abc", 0, 1);
+        b.extend_selection(Buffer::move_right);
+        b.extend_selection(Buffer::move_left);
+        assert_eq!(b.selection(), None);
+        assert_eq!(b.selected_text(), None);
+    }
+
+    #[test]
+    fn plain_left_and_right_collapse_to_the_ends_of_the_selection() {
+        for (motion, expected) in [
+            (Buffer::move_left as fn(&mut Buffer), 1),
+            (Buffer::move_right, 3),
+        ] {
+            let mut b = at("abcde", 0, 1);
+            b.extend_selection(Buffer::move_right);
+            b.extend_selection(Buffer::move_right);
+            motion(&mut b);
+            assert_eq!(b.cursor(), (0, expected));
+            assert_eq!(b.selection(), None);
+        }
+    }
+
+    #[test]
+    fn other_plain_movements_drop_the_selection() {
+        for motion in [
+            Buffer::move_up,
+            Buffer::move_down,
+            Buffer::move_home,
+            Buffer::move_end,
+        ] {
+            let mut b = at("ab\ncd", 0, 1);
+            b.extend_selection(Buffer::move_right);
+            motion(&mut b);
+            assert_eq!(b.selection(), None);
+        }
+    }
+
+    #[test]
+    fn typing_replaces_the_selection_and_undo_brings_it_back() {
+        let mut b = at("one two", 0, 0);
+        for _ in 0..3 {
+            b.extend_selection(Buffer::move_right);
+        }
+        type_str(&mut b, "six");
+        assert_eq!(b.text(), "six two");
+        assert_eq!(b.selection(), None);
+        b.undo();
+        assert_eq!(b.text(), "one two");
+    }
+
+    #[test]
+    fn backspace_delete_newline_and_paste_replace_the_selection() {
+        type Case = (fn(&mut Buffer), &'static str);
+        let edits: [Case; 4] = [
+            (Buffer::backspace, "ad"),
+            (Buffer::delete, "ad"),
+            (Buffer::insert_newline, "a\nd"),
+            (|b| b.insert_text("XY"), "aXYd"),
+        ];
+        for (apply, expected) in edits {
+            let mut b = at("abcd", 0, 1);
+            b.extend_selection(Buffer::move_right);
+            b.extend_selection(Buffer::move_right);
+            apply(&mut b);
+            assert_eq!(b.text(), expected);
+        }
+    }
+
+    #[test]
+    fn select_all_covers_the_whole_text() {
+        let mut b = at("ab\ncd", 0, 1);
+        b.select_all();
+        assert_eq!(b.selected_text().as_deref(), Some("ab\ncd"));
+    }
+
+    #[test]
+    fn undo_clears_the_selection() {
+        let mut b = Buffer::from_text("");
+        type_str(&mut b, "abc");
+        b.select_all();
+        b.undo();
+        assert_eq!(b.selection(), None);
     }
 
     #[test]
