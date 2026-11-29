@@ -9,12 +9,14 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use crate::clipboard::{Clipboard, SystemClipboard};
+use crate::palette::{Action, Palette};
 use crate::{input, view, which_key};
 
 /// The commands named in the bottom line, most important first.
 const HELP: &[(Command, &str)] = &[
     (Command::Save, "Save"),
     (Command::Quit, "Quit"),
+    (Command::Palette, "Commands"),
     (Command::Undo, "Undo"),
     (Command::Redo, "Redo"),
     (Command::Copy, "Copy"),
@@ -39,6 +41,7 @@ pub struct App {
     /// First visible line and first visible screen column.
     scroll_line: usize,
     scroll_col: usize,
+    palette: Option<Palette>,
     /// The keys of a shortcut pressed so far.
     pending: Vec<Key>,
     /// Height of the text area at the last draw, used for paging.
@@ -58,6 +61,7 @@ impl App {
             quit_armed: false,
             scroll_line: 0,
             scroll_col: 0,
+            palette: None,
             pending: Vec::new(),
             page_height: 1,
         }
@@ -67,6 +71,22 @@ impl App {
         let Some(key) = input::key(event) else {
             return;
         };
+        if let Some(palette) = &mut self.palette {
+            // The key that opens the palette closes it again.
+            if self.keymap.lookup(&[key]) == Lookup::Run(Command::Palette) {
+                self.palette = None;
+                return;
+            }
+            match palette.key(key) {
+                Action::Stay => {}
+                Action::Close => self.palette = None,
+                Action::Run(command) => {
+                    self.palette = None;
+                    self.run(command);
+                }
+            }
+            return;
+        }
         if self.pending.is_empty() {
             self.message = None;
         } else if key.code == Code::Escape {
@@ -175,6 +195,7 @@ impl App {
                     buffer.insert_text(&text);
                 }
             }
+            Command::Palette => self.palette = Some(Palette::default()),
             Command::Newline => buffer.insert_newline(),
             Command::Indent => buffer.insert_char('\t'),
             Command::Backspace => buffer.backspace(),
@@ -202,7 +223,10 @@ impl App {
         self.quit_armed = false;
         self.pending.clear();
         self.message = None;
-        self.buffer.insert_text(text);
+        match &mut self.palette {
+            Some(palette) => palette.add(text),
+            None => self.buffer.insert_text(text),
+        }
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
@@ -272,7 +296,10 @@ impl App {
             which_key::draw(screen, text_area, &self.keymap, &self.pending);
         }
 
-        if text_height > 0 {
+        if let Some(palette) = &self.palette {
+            let text_area = Rect::new(0, 0, area.width, text_height);
+            palette.draw(frame, text_area, &self.keymap);
+        } else if text_height > 0 {
             // Both offsets are smaller than the area, so they fit in a u16.
             frame.set_cursor_position((
                 gutter + (screen_col - self.scroll_col) as u16,
@@ -780,6 +807,85 @@ mod tests {
         let mut app = app("abc");
         ctrl(&mut app, ' ');
         for (width, height) in [(1, 1), (5, 3), (10, 2), (30, 4)] {
+            screen(&mut app, width, height);
+        }
+    }
+
+    fn type_keys(app: &mut App, text: &str) {
+        text.chars().for_each(|c| press(app, KeyCode::Char(c)));
+    }
+
+    #[test]
+    fn the_palette_lists_commands_with_their_shortcuts() {
+        let mut app = app("");
+        press(&mut app, KeyCode::F(1));
+        let shown = whole_screen(&mut app, 80, 24);
+        assert!(shown.contains(" Commands "), "{shown}");
+        let save = shown.lines().find(|l| l.contains("Save")).unwrap();
+        assert!(save.contains("Ctrl+S"), "{save}");
+        assert!(!shown.contains("Cursor left"), "{shown}");
+        assert!(!shown.contains("Open command palette"), "{shown}");
+    }
+
+    #[test]
+    fn typing_in_the_palette_filters_and_enter_runs() {
+        let mut app = app("abc");
+        press(&mut app, KeyCode::F(1));
+        type_keys(&mut app, "sel al");
+        let shown = whole_screen(&mut app, 80, 24);
+        assert!(shown.contains("> sel al"), "{shown}");
+        // The key help at the bottom names Undo too.
+        let above_help: Vec<&str> = shown.lines().take(22).collect();
+        assert!(!above_help.join("\n").contains("Undo"), "{shown}");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.buffer.selected_text().as_deref(), Some("abc"));
+        assert_eq!(app.buffer.text(), "abc");
+        assert!(!whole_screen(&mut app, 80, 24).contains("┌ Commands "));
+    }
+
+    #[test]
+    fn arrows_choose_in_the_palette_and_escape_closes_it() {
+        let mut app = app("");
+        press(&mut app, KeyCode::Char('a'));
+        leader(&mut app, 'p');
+        type_keys(&mut app, "do");
+        // "Undo" and "Redo", in the order of the command list.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.buffer.text(), "");
+        press(&mut app, KeyCode::F(1));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('b'));
+        assert_eq!(app.buffer.text(), "b");
+    }
+
+    #[test]
+    fn a_search_without_results_runs_nothing() {
+        let mut app = app("abc");
+        press(&mut app, KeyCode::F(1));
+        type_keys(&mut app, "zzzz");
+        assert!(whole_screen(&mut app, 80, 24).contains("No matching command"));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.buffer.text(), "abc");
+    }
+
+    #[test]
+    fn a_short_terminal_scrolls_the_palette_to_the_choice() {
+        let mut app = app("");
+        press(&mut app, KeyCode::F(1));
+        for _ in 0..20 {
+            press(&mut app, KeyCode::Down);
+        }
+        let last = Command::ALL
+            .iter()
+            .rev()
+            .find(|c| c.is_listed() && **c != Command::Palette);
+        let shown = whole_screen(&mut app, 60, 8);
+        assert!(shown.contains(last.unwrap().title()), "{shown}");
+        for (width, height) in [(1, 1), (5, 3), (12, 4)] {
             screen(&mut app, width, height);
         }
     }

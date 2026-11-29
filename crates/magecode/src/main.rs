@@ -2,12 +2,14 @@ mod app;
 mod clipboard;
 mod config;
 mod input;
+mod palette;
 mod popup;
 mod view;
 mod which_key;
 
 use std::ffi::OsString;
 use std::io::stdout;
+use std::panic;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -16,8 +18,10 @@ use magecode_core::{Buffer, Keymap};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 
 use app::App;
 use clipboard::SystemClipboard;
@@ -69,12 +73,32 @@ fn open(argument: OsString) -> anyhow::Result<App> {
 
 fn edit(app: App) -> anyhow::Result<()> {
     let mut terminal = ratatui::try_init()?;
-    let result = execute!(stdout(), EnableBracketedPaste)
-        .map_err(anyhow::Error::from)
-        .and_then(|()| run(&mut terminal, app));
-    let _ = execute!(stdout(), DisableBracketedPaste);
+    // A crash must not leave the terminal in these modes either.
+    let earlier_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        leave_modes();
+        earlier_hook(info);
+    }));
+    let result = enter_modes().and_then(|()| run(&mut terminal, app));
+    leave_modes();
     ratatui::restore();
     result
+}
+
+fn enter_modes() -> anyhow::Result<()> {
+    execute!(stdout(), EnableBracketedPaste)?;
+    // Where supported, this tells apart keys that otherwise look the same, such
+    // as Ctrl+P and Ctrl+Shift+P.
+    if supports_keyboard_enhancement().unwrap_or(false) {
+        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+        execute!(stdout(), PushKeyboardEnhancementFlags(flags))?;
+    }
+    Ok(())
+}
+
+/// Undoes [`enter_modes`]. Popping does nothing if nothing was pushed.
+fn leave_modes() {
+    let _ = execute!(stdout(), PopKeyboardEnhancementFlags, DisableBracketedPaste);
 }
 
 fn run(terminal: &mut DefaultTerminal, mut app: App) -> anyhow::Result<()> {

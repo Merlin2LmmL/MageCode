@@ -43,6 +43,7 @@ commands! {
     Copy, "edit.copy", "Copy", true;
     Cut, "edit.cut", "Cut", true;
     Paste, "edit.paste", "Paste", true;
+    Palette, "palette.open", "Open command palette", true;
     Newline, "edit.newline", "New line", false;
     Indent, "edit.indent", "Insert tab", false;
     Backspace, "edit.backspace", "Delete backwards", false;
