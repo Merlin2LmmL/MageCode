@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 magecode-core = { path = "../magecode-core" }
 ratatui = "0.30.2"
 unicode-width = "0.2.3"

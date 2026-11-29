@@ -162,6 +162,39 @@ impl Buffer {
         }
     }
 
+    /// What copying takes: the selection, or else the whole current line.
+    pub fn copy_text(&self) -> String {
+        if let Some(selected) = self.selected_text() {
+            return selected;
+        }
+        if self.rope.len_chars() == 0 {
+            return String::new();
+        }
+        let (line, _) = self.cursor();
+        self.line(line) + self.line_ending()
+    }
+
+    /// Removes and returns what [`copy_text`](Self::copy_text) would take.
+    pub fn cut(&mut self) -> String {
+        let text = self.copy_text();
+        if !self.delete_selection() {
+            let line = self.cursor().0;
+            let (start, end) = if line + 1 < self.line_count() {
+                (
+                    self.rope.line_to_char(line),
+                    self.rope.line_to_char(line + 1),
+                )
+            } else if line > 0 {
+                // The last line takes the line ending before it along.
+                (self.line_end(line - 1), self.rope.len_chars())
+            } else {
+                (0, self.rope.len_chars())
+            };
+            self.replace(start, end, "", Kind::Other);
+        }
+        text
+    }
+
     pub fn undo(&mut self) {
         if let Some(step) = self.history.undo() {
             let end = step.at + step.inserted.chars().count();
@@ -648,6 +681,45 @@ mod tests {
         b.select_all();
         b.undo();
         assert_eq!(b.selection(), None);
+    }
+
+    #[test]
+    fn copy_takes_the_selection_or_else_the_whole_line() {
+        let mut b = at("abc\r\ndef", 0, 1);
+        assert_eq!(b.copy_text(), "abc\r\n");
+        b.extend_selection(Buffer::move_right);
+        assert_eq!(b.copy_text(), "b");
+        assert_eq!(at("abc\ndef", 1, 1).copy_text(), "def\n");
+        assert_eq!(Buffer::from_text("").copy_text(), "");
+    }
+
+    #[test]
+    fn cut_removes_the_selection_as_one_undo_step() {
+        let mut b = at("abcd", 0, 1);
+        b.extend_selection(Buffer::move_right);
+        b.extend_selection(Buffer::move_right);
+        assert_eq!(b.cut(), "bc");
+        assert_eq!(b.text(), "ad");
+        b.undo();
+        assert_eq!(b.text(), "abcd");
+    }
+
+    #[test]
+    fn cut_without_a_selection_removes_the_line() {
+        let mut b = at("one\ntwo\nthree", 1, 2);
+        assert_eq!(b.cut(), "two\n");
+        assert_eq!(b.text(), "one\nthree");
+        assert_eq!(b.cursor(), (1, 0));
+    }
+
+    #[test]
+    fn cutting_the_last_line_leaves_no_empty_line_behind() {
+        let mut b = at("one\ntwo", 1, 1);
+        assert_eq!(b.cut(), "two\n");
+        assert_eq!(b.text(), "one");
+        assert_eq!(b.cut(), "one\n");
+        assert_eq!(b.text(), "");
+        assert_eq!(b.cut(), "");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod app;
+mod clipboard;
 mod view;
 
 use std::io::stdout;
@@ -13,6 +14,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 
 use app::App;
+use clipboard::SystemClipboard;
 
 const USAGE: &str = "Usage: magecode <file>";
 
@@ -28,7 +30,12 @@ fn main() -> ExitCode {
     }
 
     // Open before taking over the terminal, so errors print normally.
-    match Buffer::open(&PathBuf::from(first)).and_then(|buffer| edit(App::new(buffer))) {
+    let opened = Buffer::open(&PathBuf::from(first)).and_then(|buffer| {
+        let mut app = App::new(buffer);
+        app.clipboard = Box::new(SystemClipboard::connect());
+        edit(app)
+    });
+    match opened {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("magecode: {error:#}");

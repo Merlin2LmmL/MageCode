@@ -4,14 +4,16 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 
+use crate::clipboard::{Clipboard, SystemClipboard};
 use crate::view;
 
-const HELP: &str = "Ctrl+S Save  Ctrl+Q Quit  Ctrl+Z Undo  Ctrl+Y Redo  Ctrl+A All";
+const HELP: &str = "Ctrl+S Save  Ctrl+Q Quit  Ctrl+Z/Y Undo/Redo  Ctrl+C/X/V Copy/Cut/Paste";
 /// Status bar and message line.
 const BOTTOM_ROWS: u16 = 2;
 
 pub struct App {
     pub buffer: Buffer,
+    pub clipboard: Box<dyn Clipboard>,
     pub should_quit: bool,
     /// Replaces the key help until the next key press.
     message: Option<String>,
@@ -28,6 +30,7 @@ impl App {
     pub fn new(buffer: Buffer) -> Self {
         App {
             buffer,
+            clipboard: Box::new(SystemClipboard::offline()),
             should_quit: false,
             message: None,
             quit_armed: false,
@@ -47,6 +50,19 @@ impl App {
                 KeyCode::Char('z') => self.buffer.undo(),
                 KeyCode::Char('y') => self.buffer.redo(),
                 KeyCode::Char('a') => self.buffer.select_all(),
+                KeyCode::Char('c') => {
+                    let text = self.buffer.copy_text();
+                    self.copy(&text);
+                }
+                KeyCode::Char('x') => {
+                    let text = self.buffer.cut();
+                    self.copy(&text);
+                }
+                KeyCode::Char('v') => {
+                    if let Some(text) = self.clipboard.get() {
+                        self.buffer.insert_text(&text);
+                    }
+                }
                 KeyCode::Char('q') => self.quit(quit_armed),
                 _ => {}
             }
@@ -161,6 +177,13 @@ impl App {
         format!(" {name}{modified}   {}:{}", line + 1, col + 1)
     }
 
+    fn copy(&mut self, text: &str) {
+        // Copying nothing shouldn't wipe what was copied before.
+        if !text.is_empty() && !self.clipboard.set(text) {
+            self.message = Some("Copied only inside MageCode: no system clipboard.".to_string());
+        }
+    }
+
     fn save(&mut self) {
         self.message = Some(match self.buffer.save() {
             Ok(()) => "Saved".to_string(),
@@ -201,6 +224,8 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::style::Modifier;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     fn app(text: &str) -> App {
         App::new(Buffer::from_text(text))
@@ -429,6 +454,67 @@ mod tests {
             highlighted(&mut long, 9, 3),
             [(4, 0), (5, 0), (6, 0), (7, 0)]
         );
+    }
+
+    /// Stands in for the system clipboard, which tests must not overwrite.
+    #[derive(Clone, Default)]
+    struct SharedClipboard(Rc<RefCell<Option<String>>>);
+
+    impl Clipboard for SharedClipboard {
+        fn set(&mut self, text: &str) -> bool {
+            *self.0.borrow_mut() = Some(text.to_string());
+            true
+        }
+
+        fn get(&mut self) -> Option<String> {
+            self.0.borrow().clone()
+        }
+    }
+
+    fn app_with_clipboard(text: &str) -> (App, SharedClipboard) {
+        let mut app = app(text);
+        let clipboard = SharedClipboard::default();
+        app.clipboard = Box::new(clipboard.clone());
+        (app, clipboard)
+    }
+
+    #[test]
+    fn ctrl_c_and_ctrl_x_put_text_on_the_clipboard() {
+        let (mut app, mut clipboard) = app_with_clipboard("abc");
+        shift(&mut app, KeyCode::Right);
+        ctrl(&mut app, 'c');
+        assert_eq!(clipboard.get().as_deref(), Some("a"));
+        assert_eq!(app.buffer.text(), "abc");
+        ctrl(&mut app, 'x');
+        assert_eq!(app.buffer.text(), "bc");
+    }
+
+    #[test]
+    fn ctrl_v_pastes_what_another_program_copied() {
+        let (mut app, mut clipboard) = app_with_clipboard("");
+        clipboard.set("from\r\noutside");
+        ctrl(&mut app, 'v');
+        assert_eq!(app.buffer.text(), "from\noutside");
+    }
+
+    #[test]
+    fn copying_nothing_keeps_the_clipboard() {
+        let (mut app, mut clipboard) = app_with_clipboard("");
+        clipboard.set("keep");
+        ctrl(&mut app, 'c');
+        ctrl(&mut app, 'x');
+        assert_eq!(clipboard.get().as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn without_a_system_clipboard_copy_and_paste_work_inside_the_editor() {
+        let mut app = app("ab");
+        shift(&mut app, KeyCode::Right);
+        ctrl(&mut app, 'c');
+        assert!(screen(&mut app, 80, 4).0[3].contains("only inside MageCode"));
+        press(&mut app, KeyCode::End);
+        ctrl(&mut app, 'v');
+        assert_eq!(app.buffer.text(), "aba");
     }
 
     #[test]
