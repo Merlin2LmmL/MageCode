@@ -44,6 +44,7 @@ commands! {
     Cut, "edit.cut", "Cut", true;
     Paste, "edit.paste", "Paste", true;
     Palette, "palette.open", "Open command palette", true;
+    Spellbook, "spellbook.open", "Open the spellbook", true;
     Newline, "edit.newline", "New line", false;
     Indent, "edit.indent", "Insert tab", false;
     Backspace, "edit.backspace", "Delete backwards", false;

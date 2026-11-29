@@ -198,6 +198,8 @@ const DEFAULT_BINDINGS: &[(&str, Command)] = &[
     ("f1", Command::Palette),
     ("ctrl+shift+p", Command::Palette),
     ("<leader> p", Command::Palette),
+    ("ctrl+g", Command::Spellbook),
+    ("<leader> m", Command::Spellbook),
     ("enter", Command::Newline),
     ("tab", Command::Indent),
     ("backspace", Command::Backspace),

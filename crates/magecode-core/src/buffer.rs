@@ -315,7 +315,7 @@ impl Buffer {
     }
 
     /// The ending used by the first line, `\n` if there is none yet.
-    fn line_ending(&self) -> &'static str {
+    pub fn line_ending(&self) -> &'static str {
         let end = self.line_end(0);
         if self.rope.get_char(end) == Some('\r') {
             "\r\n"

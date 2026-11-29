@@ -4,6 +4,7 @@ mod config;
 mod input;
 mod palette;
 mod popup;
+mod spellbook;
 mod view;
 mod which_key;
 

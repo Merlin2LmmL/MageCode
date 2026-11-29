@@ -10,6 +10,7 @@ use ratatui::style::Style;
 
 use crate::clipboard::{Clipboard, SystemClipboard};
 use crate::palette::{Action, Palette};
+use crate::spellbook::{Facts, Spellbook};
 use crate::{input, view, which_key};
 
 /// The commands named in the bottom line, most important first.
@@ -17,6 +18,7 @@ const HELP: &[(Command, &str)] = &[
     (Command::Save, "Save"),
     (Command::Quit, "Quit"),
     (Command::Palette, "Commands"),
+    (Command::Spellbook, "Spellbook"),
     (Command::Undo, "Undo"),
     (Command::Redo, "Redo"),
     (Command::Copy, "Copy"),
@@ -42,6 +44,7 @@ pub struct App {
     scroll_line: usize,
     scroll_col: usize,
     palette: Option<Palette>,
+    spellbook: Option<Spellbook>,
     /// The keys of a shortcut pressed so far.
     pending: Vec<Key>,
     /// Height of the text area at the last draw, used for paging.
@@ -62,6 +65,7 @@ impl App {
             scroll_line: 0,
             scroll_col: 0,
             palette: None,
+            spellbook: None,
             pending: Vec::new(),
             page_height: 1,
         }
@@ -71,6 +75,13 @@ impl App {
         let Some(key) = input::key(event) else {
             return;
         };
+        if let Some(spellbook) = &mut self.spellbook {
+            let toggled = self.keymap.lookup(&[key]) == Lookup::Run(Command::Spellbook);
+            if toggled || !spellbook.key(key) {
+                self.spellbook = None;
+            }
+            return;
+        }
         if let Some(palette) = &mut self.palette {
             // The key that opens the palette closes it again.
             if self.keymap.lookup(&[key]) == Lookup::Run(Command::Palette) {
@@ -196,6 +207,7 @@ impl App {
                 }
             }
             Command::Palette => self.palette = Some(Palette::default()),
+            Command::Spellbook => self.spellbook = Some(Spellbook::default()),
             Command::Newline => buffer.insert_newline(),
             Command::Indent => buffer.insert_char('\t'),
             Command::Backspace => buffer.backspace(),
@@ -225,7 +237,9 @@ impl App {
         self.message = None;
         match &mut self.palette {
             Some(palette) => palette.add(text),
-            None => self.buffer.insert_text(text),
+            // There is nothing to paste into while the spellbook is open.
+            None if self.spellbook.is_none() => self.buffer.insert_text(text),
+            None => {}
         }
     }
 
@@ -296,7 +310,16 @@ impl App {
             which_key::draw(screen, text_area, &self.keymap, &self.pending);
         }
 
-        if let Some(palette) = &self.palette {
+        if let Some(spellbook) = &mut self.spellbook {
+            let facts = Facts {
+                buffer: &self.buffer,
+                keymap: &self.keymap,
+                keymap_file: self.keymap_file.as_deref(),
+                problems: &self.problems,
+            };
+            let text_area = Rect::new(0, 0, area.width, text_height);
+            spellbook.draw(frame, text_area, &facts);
+        } else if let Some(palette) = &self.palette {
             let text_area = Rect::new(0, 0, area.width, text_height);
             palette.draw(frame, text_area, &self.keymap);
         } else if text_height > 0 {
@@ -886,6 +909,96 @@ mod tests {
         let shown = whole_screen(&mut app, 60, 8);
         assert!(shown.contains(last.unwrap().title()), "{shown}");
         for (width, height) in [(1, 1), (5, 3), (12, 4)] {
+            screen(&mut app, width, height);
+        }
+    }
+
+    #[test]
+    fn the_spellbook_shows_a_mage_shortcuts_features_and_the_file() {
+        let mut app = app("a\r\nb");
+        ctrl(&mut app, 'g');
+        let shown = whole_screen(&mut app, 100, 80);
+        for expected in [
+            "Spellbook",
+            "(o  o)",
+            "[no name]",
+            "2 lines, CRLF line endings",
+            "Spells",
+            "Moving and typing",
+            "Leader key: Ctrl+Space",
+            "Features",
+            "Syntax highlighting: not yet",
+            "Run script: not yet",
+        ] {
+            assert!(shown.contains(expected), "missing {expected:?}\n{shown}");
+        }
+    }
+
+    #[test]
+    fn the_spellbook_shows_the_shortcuts_that_apply_now() {
+        let mut app = app("");
+        app.keymap.unbind(&keys("ctrl+s"));
+        app.keymap.bind(keys("alt+j"), Command::Down);
+        ctrl(&mut app, 'g');
+        let shown = whole_screen(&mut app, 100, 80);
+        let row = |title: &str| {
+            let found = shown.lines().find(|l| l.contains(title));
+            found
+                .unwrap_or_else(|| panic!("no {title}\n{shown}"))
+                .to_string()
+        };
+        // Not just "Ctrl+S", which is also how "Ctrl+Space" starts.
+        assert!(!row("Save").contains("Ctrl+S,"), "{shown}");
+        assert!(row("Save").contains("Ctrl+Space w"), "{shown}");
+        assert!(row("Cursor down").contains("Down, Alt+J"), "{shown}");
+    }
+
+    #[test]
+    fn the_spellbook_lists_keymap_problems() {
+        let mut app = app("");
+        app.problems = vec!["something is off".to_string()];
+        ctrl(&mut app, 'g');
+        assert!(whole_screen(&mut app, 100, 80).contains("something is off"));
+    }
+
+    #[test]
+    fn the_spellbook_scrolls_and_swallows_typing() {
+        let mut app = app("abc");
+        ctrl(&mut app, 'g');
+        assert!(!whole_screen(&mut app, 100, 12).contains("Keymap file"));
+        type_keys(&mut app, "xyz");
+        app.paste("pasted");
+        for _ in 0..200 {
+            press(&mut app, KeyCode::Down);
+        }
+        assert!(whole_screen(&mut app, 100, 12).contains("Keymap file"));
+        // Scrolling past the end must not need as many presses to come back.
+        for _ in 0..12 {
+            press(&mut app, KeyCode::PageUp);
+        }
+        assert!(whole_screen(&mut app, 100, 12).contains("1 line, LF"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.buffer.text(), "abc");
+        assert!(!whole_screen(&mut app, 100, 12).contains("┌ Spellbook"));
+    }
+
+    #[test]
+    fn the_same_shortcut_closes_the_spellbook() {
+        let mut app = app("");
+        leader(&mut app, 'm');
+        assert!(whole_screen(&mut app, 100, 30).contains("┌ Spellbook"));
+        ctrl(&mut app, 'g');
+        assert!(!whole_screen(&mut app, 100, 30).contains("┌ Spellbook"));
+    }
+
+    #[test]
+    fn a_narrow_spellbook_leaves_out_the_picture() {
+        let mut app = app("");
+        ctrl(&mut app, 'g');
+        let shown = whole_screen(&mut app, 50, 30);
+        assert!(!shown.contains("(o  o)"), "{shown}");
+        assert!(shown.contains("[no name]"), "{shown}");
+        for (width, height) in [(1, 1), (5, 3), (80, 4)] {
             screen(&mut app, width, height);
         }
     }
