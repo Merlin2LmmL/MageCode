@@ -1,18 +1,28 @@
-use magecode_core::Buffer;
+use magecode_core::{Buffer, Code, Command, Key, Keymap, Lookup};
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use crate::clipboard::{Clipboard, SystemClipboard};
-use crate::view;
+use crate::{input, view};
 
-const HELP: &str = "Ctrl+S Save  Ctrl+Q Quit  Ctrl+Z/Y Undo/Redo  Ctrl+C/X/V Copy/Cut/Paste";
+/// The commands named in the bottom line, most important first.
+const HELP: &[(Command, &str)] = &[
+    (Command::Save, "Save"),
+    (Command::Quit, "Quit"),
+    (Command::Undo, "Undo"),
+    (Command::Redo, "Redo"),
+    (Command::Copy, "Copy"),
+    (Command::Cut, "Cut"),
+    (Command::Paste, "Paste"),
+];
 /// Status bar and message line.
 const BOTTOM_ROWS: u16 = 2;
 
 pub struct App {
     pub buffer: Buffer,
+    pub keymap: Keymap,
     pub clipboard: Box<dyn Clipboard>,
     pub should_quit: bool,
     /// Replaces the key help until the next key press.
@@ -22,6 +32,8 @@ pub struct App {
     /// First visible line and first visible screen column.
     scroll_line: usize,
     scroll_col: usize,
+    /// The keys of a shortcut pressed so far.
+    pending: Vec<Key>,
     /// Height of the text area at the last draw, used for paging.
     page_height: usize,
 }
@@ -30,70 +42,121 @@ impl App {
     pub fn new(buffer: Buffer) -> Self {
         App {
             buffer,
+            keymap: Keymap::default(),
             clipboard: Box::new(SystemClipboard::offline()),
             should_quit: false,
             message: None,
             quit_armed: false,
             scroll_line: 0,
             scroll_col: 0,
+            pending: Vec::new(),
             page_height: 1,
         }
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) {
-        let quit_armed = std::mem::take(&mut self.quit_armed);
-        self.message = None;
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('s') => self.save(),
-                KeyCode::Char('z') => self.buffer.undo(),
-                KeyCode::Char('y') => self.buffer.redo(),
-                KeyCode::Char('a') => self.buffer.select_all(),
-                KeyCode::Char('c') => {
-                    let text = self.buffer.copy_text();
-                    self.copy(&text);
-                }
-                KeyCode::Char('x') => {
-                    let text = self.buffer.cut();
-                    self.copy(&text);
-                }
-                KeyCode::Char('v') => {
-                    if let Some(text) = self.clipboard.get() {
-                        self.buffer.insert_text(&text);
+    pub fn handle_key(&mut self, event: KeyEvent) {
+        let Some(key) = input::key(event) else {
+            return;
+        };
+        if self.pending.is_empty() {
+            self.message = None;
+        } else if key.code == Code::Escape {
+            self.pending.clear();
+            return;
+        }
+        self.pending.push(key);
+        match self.keymap.lookup(&self.pending) {
+            Lookup::Prefix => {}
+            Lookup::Run(command) => {
+                self.pending.clear();
+                self.run(command);
+            }
+            Lookup::Nothing => {
+                let pressed = std::mem::take(&mut self.pending);
+                match pressed[..] {
+                    [key] => self.unbound(key),
+                    _ => {
+                        let keys: Vec<String> = pressed.iter().map(Key::to_string).collect();
+                        self.message = Some(format!("No shortcut for {}", keys.join(" ")));
                     }
                 }
-                KeyCode::Char('q') => self.quit(quit_armed),
-                _ => {}
             }
-            return;
         }
-        if key.modifiers.contains(KeyModifiers::ALT) {
-            return;
-        }
+    }
 
-        if let Some(motion) = motion(key.code, self.page_height) {
-            if key.modifiers.contains(KeyModifiers::SHIFT) {
-                self.buffer.extend_selection(motion);
-            } else {
-                motion(&mut self.buffer);
-            }
-            return;
-        }
-
-        let buffer = &mut self.buffer;
+    /// A key on its own that isn't a shortcut.
+    fn unbound(&mut self, key: Key) {
         match key.code {
-            KeyCode::Char(c) => buffer.insert_char(c),
-            KeyCode::Tab => buffer.insert_char('\t'),
-            KeyCode::Enter => buffer.insert_newline(),
-            KeyCode::Backspace => buffer.backspace(),
-            KeyCode::Delete => buffer.delete(),
+            Code::Char(c) if !key.ctrl && !key.alt => {
+                self.quit_armed = false;
+                self.buffer.insert_char(c);
+            }
+            // Holding shift shouldn't stop these from working.
+            Code::Enter | Code::Backspace | Code::Delete if key.shift => {
+                let unshifted = Key {
+                    shift: false,
+                    ..key
+                };
+                if let Lookup::Run(command) = self.keymap.lookup(&[unshifted]) {
+                    self.run(command);
+                }
+            }
             _ => {}
+        }
+    }
+
+    pub fn run(&mut self, command: Command) {
+        // Any other command cancels a pending quit.
+        let quit_armed = std::mem::take(&mut self.quit_armed);
+        let page = self.page_height;
+        let buffer = &mut self.buffer;
+        let up_a_page = |b: &mut Buffer| (0..page).for_each(|_| b.move_up());
+        let down_a_page = |b: &mut Buffer| (0..page).for_each(|_| b.move_down());
+        match command {
+            Command::Save => self.save(),
+            Command::Quit => self.quit(quit_armed),
+            Command::Undo => buffer.undo(),
+            Command::Redo => buffer.redo(),
+            Command::SelectAll => buffer.select_all(),
+            Command::Copy => {
+                let text = buffer.copy_text();
+                self.copy(&text);
+            }
+            Command::Cut => {
+                let text = buffer.cut();
+                self.copy(&text);
+            }
+            Command::Paste => {
+                if let Some(text) = self.clipboard.get() {
+                    buffer.insert_text(&text);
+                }
+            }
+            Command::Newline => buffer.insert_newline(),
+            Command::Indent => buffer.insert_char('\t'),
+            Command::Backspace => buffer.backspace(),
+            Command::Delete => buffer.delete(),
+            Command::Left => buffer.move_left(),
+            Command::Right => buffer.move_right(),
+            Command::Up => buffer.move_up(),
+            Command::Down => buffer.move_down(),
+            Command::LineStart => buffer.move_home(),
+            Command::LineEnd => buffer.move_end(),
+            Command::PageUp => up_a_page(buffer),
+            Command::PageDown => down_a_page(buffer),
+            Command::SelectLeft => buffer.extend_selection(Buffer::move_left),
+            Command::SelectRight => buffer.extend_selection(Buffer::move_right),
+            Command::SelectUp => buffer.extend_selection(Buffer::move_up),
+            Command::SelectDown => buffer.extend_selection(Buffer::move_down),
+            Command::SelectLineStart => buffer.extend_selection(Buffer::move_home),
+            Command::SelectLineEnd => buffer.extend_selection(Buffer::move_end),
+            Command::SelectPageUp => buffer.extend_selection(up_a_page),
+            Command::SelectPageDown => buffer.extend_selection(down_a_page),
         }
     }
 
     pub fn paste(&mut self, text: &str) {
         self.quit_armed = false;
+        self.pending.clear();
         self.message = None;
         self.buffer.insert_text(text);
     }
@@ -143,7 +206,14 @@ impl App {
                 usize::from(area.width),
                 Style::new().reversed(),
             );
-            let message = self.message.as_deref().unwrap_or(HELP);
+            let help;
+            let message = match &self.message {
+                Some(message) => message,
+                None => {
+                    help = self.help_text();
+                    &help
+                }
+            };
             screen.set_stringn(
                 0,
                 status.y + 1,
@@ -160,6 +230,17 @@ impl App {
                 (line - self.scroll_line) as u16,
             ));
         }
+    }
+
+    fn help_text(&self) -> String {
+        let entries: Vec<String> = HELP
+            .iter()
+            .filter_map(|&(command, label)| {
+                let keys = self.keymap.shortcut(command)?;
+                Some(format!("{keys} {label}"))
+            })
+            .collect();
+        entries.join("  ")
     }
 
     fn status_text(&self, line: usize, col: usize) -> String {
@@ -196,26 +277,9 @@ impl App {
             self.should_quit = true;
         } else {
             self.quit_armed = true;
-            self.message =
-                Some("Unsaved changes. Press Ctrl+Q again to quit without saving.".to_string());
+            self.message = Some("Unsaved changes. Quit again to discard them.".to_string());
         }
     }
-}
-
-/// The cursor movement a key stands for, if it is one.
-fn motion(code: KeyCode, page_height: usize) -> Option<impl Fn(&mut Buffer)> {
-    let (step, times): (fn(&mut Buffer), usize) = match code {
-        KeyCode::Left => (Buffer::move_left, 1),
-        KeyCode::Right => (Buffer::move_right, 1),
-        KeyCode::Up => (Buffer::move_up, 1),
-        KeyCode::Down => (Buffer::move_down, 1),
-        KeyCode::Home => (Buffer::move_home, 1),
-        KeyCode::End => (Buffer::move_end, 1),
-        KeyCode::PageUp => (Buffer::move_up, page_height),
-        KeyCode::PageDown => (Buffer::move_down, page_height),
-        _ => return None,
-    };
-    Some(move |buffer: &mut Buffer| (0..times).for_each(|_| step(buffer)))
 }
 
 #[cfg(test)]
@@ -223,6 +287,7 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::style::Modifier;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -515,6 +580,86 @@ mod tests {
         press(&mut app, KeyCode::End);
         ctrl(&mut app, 'v');
         assert_eq!(app.buffer.text(), "aba");
+    }
+
+    #[test]
+    fn custom_shortcuts_run_their_command() {
+        let mut app = app("");
+        app.keymap.bind(keys("ctrl+k ctrl+u"), Command::Undo);
+        press(&mut app, KeyCode::Char('a'));
+        ctrl(&mut app, 'k');
+        ctrl(&mut app, 'u');
+        assert_eq!(app.buffer.text(), "");
+    }
+
+    fn leader(app: &mut App, c: char) {
+        ctrl(app, ' ');
+        press(app, KeyCode::Char(c));
+    }
+
+    #[test]
+    fn keys_inside_a_chord_are_not_typed() {
+        let mut app = app("");
+        leader(&mut app, 'a');
+        assert_eq!(app.buffer.text(), "");
+    }
+
+    #[test]
+    fn an_unknown_chord_says_so_and_types_nothing() {
+        let mut app = app("");
+        leader(&mut app, 'z');
+        assert_eq!(app.buffer.text(), "");
+        assert!(screen(&mut app, 80, 4).0[3].contains("No shortcut for Ctrl+Space z"));
+        press(&mut app, KeyCode::Char('z'));
+        assert_eq!(app.buffer.text(), "z");
+    }
+
+    #[test]
+    fn escape_cancels_a_chord() {
+        let mut app = app("");
+        ctrl(&mut app, ' ');
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.buffer.text(), "a");
+    }
+
+    #[test]
+    fn shift_does_not_stop_backspace_and_enter_from_working() {
+        let mut app = app("");
+        press(&mut app, KeyCode::Char('a'));
+        shift(&mut app, KeyCode::Enter);
+        shift(&mut app, KeyCode::Backspace);
+        assert_eq!(app.buffer.text(), "a");
+        shift(&mut app, KeyCode::BackTab);
+        assert_eq!(app.buffer.text(), "a");
+    }
+
+    #[test]
+    fn quitting_through_the_leader_also_asks_twice() {
+        let mut app = app("");
+        press(&mut app, KeyCode::Char('a'));
+        leader(&mut app, 'q');
+        assert!(!app.should_quit);
+        leader(&mut app, 'q');
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn the_key_help_follows_the_keymap() {
+        let mut app = app("");
+        app.keymap = Keymap::default();
+        app.keymap.unbind(&keys("ctrl+s"));
+        app.keymap.bind(keys("f5"), Command::Save);
+        let help = screen(&mut app, 100, 4).0[3].clone();
+        assert!(
+            help.contains("Ctrl+Space w") || help.contains("F5 Save"),
+            "{help}"
+        );
+        assert!(!help.contains("Ctrl+S "), "{help}");
+    }
+
+    fn keys(text: &str) -> Vec<Key> {
+        magecode_core::parse_sequence(text, Keymap::default().leader).unwrap()
     }
 
     #[test]

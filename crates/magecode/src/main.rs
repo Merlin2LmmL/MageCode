@@ -1,5 +1,6 @@
 mod app;
 mod clipboard;
+mod input;
 mod view;
 
 use std::io::stdout;
