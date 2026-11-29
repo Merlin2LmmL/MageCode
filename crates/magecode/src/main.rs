@@ -2,7 +2,9 @@ mod app;
 mod clipboard;
 mod config;
 mod input;
+mod popup;
 mod view;
+mod which_key;
 
 use std::ffi::OsString;
 use std::io::stdout;

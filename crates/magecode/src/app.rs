@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use crate::clipboard::{Clipboard, SystemClipboard};
-use crate::{input, view};
+use crate::{input, view, which_key};
 
 /// The commands named in the bottom line, most important first.
 const HELP: &[(Command, &str)] = &[
@@ -265,6 +265,11 @@ impl App {
                 usize::from(area.width),
                 Style::new(),
             );
+        }
+
+        if !self.pending.is_empty() {
+            let text_area = Rect::new(0, 0, area.width, text_height);
+            which_key::draw(screen, text_area, &self.keymap, &self.pending);
         }
 
         if text_height > 0 {
@@ -750,6 +755,33 @@ mod tests {
         app.keymap.bind(keys("f5"), Command::Undo);
         ctrl(&mut app, 's');
         assert_eq!(app.keymap.lookup(&keys("f5")), Lookup::Run(Command::Undo));
+    }
+
+    fn whole_screen(app: &mut App, width: u16, height: u16) -> String {
+        screen(app, width, height).0.join("\n")
+    }
+
+    #[test]
+    fn a_started_chord_shows_which_keys_can_follow() {
+        let mut app = app("");
+        app.keymap.bind(keys("<leader> g s"), Command::Save);
+        assert!(!whole_screen(&mut app, 60, 16).contains("Select all"));
+        ctrl(&mut app, ' ');
+        let shown = whole_screen(&mut app, 60, 16);
+        assert!(shown.contains(" Ctrl+Space "), "{shown}");
+        assert!(shown.contains("a  Select all"), "{shown}");
+        assert!(shown.contains("g  more keys"), "{shown}");
+        press(&mut app, KeyCode::Esc);
+        assert!(!whole_screen(&mut app, 60, 16).contains("Select all"));
+    }
+
+    #[test]
+    fn popups_fit_into_tiny_terminals() {
+        let mut app = app("abc");
+        ctrl(&mut app, ' ');
+        for (width, height) in [(1, 1), (5, 3), (10, 2), (30, 4)] {
+            screen(&mut app, width, height);
+        }
     }
 
     #[test]
