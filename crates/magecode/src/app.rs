@@ -1,0 +1,217 @@
+use magecode_core::Buffer;
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+
+use crate::view;
+
+const HELP: &str = "Ctrl+Q Quit";
+/// Status bar and message line.
+const BOTTOM_ROWS: u16 = 2;
+
+pub struct App {
+    pub buffer: Buffer,
+    pub should_quit: bool,
+    /// First visible line and first visible screen column.
+    scroll_line: usize,
+    scroll_col: usize,
+    /// Height of the text area at the last draw, used for paging.
+    page_height: usize,
+}
+
+impl App {
+    pub fn new(buffer: Buffer) -> Self {
+        App {
+            buffer,
+            should_quit: false,
+            scroll_line: 0,
+            scroll_col: 0,
+            page_height: 1,
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.code == KeyCode::Char('q') {
+                self.should_quit = true;
+            }
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return;
+        }
+
+        let buffer = &mut self.buffer;
+        match key.code {
+            KeyCode::Left => buffer.move_left(),
+            KeyCode::Right => buffer.move_right(),
+            KeyCode::Up => buffer.move_up(),
+            KeyCode::Down => buffer.move_down(),
+            KeyCode::Home => buffer.move_home(),
+            KeyCode::End => buffer.move_end(),
+            KeyCode::PageUp => (0..self.page_height).for_each(|_| buffer.move_up()),
+            KeyCode::PageDown => (0..self.page_height).for_each(|_| buffer.move_down()),
+            _ => {}
+        }
+    }
+
+    pub fn draw(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        let text_height = area.height.saturating_sub(BOTTOM_ROWS);
+        let width = usize::from(area.width);
+        self.page_height = usize::from(text_height).max(1);
+
+        let (line, col) = self.buffer.cursor();
+        let screen_col = view::screen_col(&self.buffer.line(line), col);
+        self.scroll_line = view::scroll_to(self.scroll_line, line, self.page_height);
+        self.scroll_col = view::scroll_to(self.scroll_col, screen_col, width.max(1));
+
+        let screen = frame.buffer_mut();
+        let visible = self.scroll_line..self.buffer.line_count();
+        for (y, index) in (0..text_height).zip(visible) {
+            let row = view::visible_part(&self.buffer.line(index), self.scroll_col, width);
+            screen.set_string(0, y, row, Style::new());
+        }
+
+        if area.height >= BOTTOM_ROWS {
+            let status = Rect::new(0, text_height, area.width, 1);
+            screen.set_style(status, Style::new().reversed());
+            screen.set_stringn(
+                0,
+                status.y,
+                self.status_text(line, col),
+                width,
+                Style::new().reversed(),
+            );
+            screen.set_stringn(0, status.y + 1, HELP, width, Style::new());
+        }
+
+        if text_height > 0 {
+            // Both offsets are smaller than the area, so they fit in a u16.
+            frame.set_cursor_position((
+                (screen_col - self.scroll_col) as u16,
+                (line - self.scroll_line) as u16,
+            ));
+        }
+    }
+
+    fn status_text(&self, line: usize, col: usize) -> String {
+        let name = match self.buffer.path() {
+            Some(path) => path.display().to_string(),
+            None => "[no name]".to_string(),
+        };
+        // A file name may contain control characters too.
+        let name = view::visible_part(&name, 0, name.chars().count() * 4);
+        format!(" {name}   {}:{}", line + 1, col + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn app(text: &str) -> App {
+        App::new(Buffer::from_text(text))
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn ctrl(app: &mut App, c: char) {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    /// Draws the app and returns the screen rows and the cursor position.
+    fn screen(app: &mut App, width: u16, height: u16) -> (Vec<String>, (u16, u16)) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let rows = (0..height)
+            .map(|y| {
+                let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+                row.trim_end().to_string()
+            })
+            .collect();
+        let cursor = terminal.get_cursor_position().unwrap();
+        (rows, (cursor.x, cursor.y))
+    }
+
+    #[test]
+    fn shows_content_and_places_the_cursor() {
+        let mut app = app("one\ntwo");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Right);
+        let (rows, cursor) = screen(&mut app, 60, 4);
+        assert_eq!(rows[..2], ["one", "two"]);
+        assert_eq!(cursor, (1, 1));
+    }
+
+    #[test]
+    fn tabs_and_wide_characters_keep_the_cursor_aligned() {
+        let mut app = app("\t日x");
+        press(&mut app, KeyCode::End);
+        let (rows, cursor) = screen(&mut app, 60, 3);
+        assert!(rows[0].starts_with("    日"));
+        assert_eq!(cursor, (7, 0));
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_terminal() {
+        let mut app = app("a\u{1b}[2Jb");
+        let (rows, _) = screen(&mut app, 60, 3);
+        assert_eq!(rows[0], "a\u{fffd}[2Jb");
+    }
+
+    #[test]
+    fn scrolls_to_keep_the_cursor_visible() {
+        let mut app = app("0\n1\n2\n3\n4\n5");
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Down);
+        }
+        let (rows, cursor) = screen(&mut app, 60, 4);
+        assert_eq!(rows[..2], ["4", "5"]);
+        assert_eq!(cursor, (0, 1));
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Up);
+        }
+        let (rows, cursor) = screen(&mut app, 60, 4);
+        assert_eq!(rows[..2], ["0", "1"]);
+        assert_eq!(cursor, (0, 0));
+    }
+
+    #[test]
+    fn scrolls_sideways_on_long_lines() {
+        let mut app = app("abcdefghij");
+        press(&mut app, KeyCode::End);
+        let (rows, cursor) = screen(&mut app, 5, 3);
+        assert_eq!(rows[0], "ghij");
+        assert_eq!(cursor, (4, 0));
+    }
+
+    #[test]
+    fn page_down_moves_by_the_height_of_the_text_area() {
+        let mut app = app("0\n1\n2\n3\n4\n5");
+        screen(&mut app, 60, 5);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.buffer.cursor().0, 3);
+    }
+
+    #[test]
+    fn ctrl_q_quits_at_once_when_nothing_changed() {
+        let mut app = app("x");
+        ctrl(&mut app, 'q');
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn tiny_terminals_do_not_panic() {
+        let mut app = app("abc");
+        for (width, height) in [(1, 1), (1, 3), (10, 2)] {
+            screen(&mut app, width, height);
+        }
+    }
+}
