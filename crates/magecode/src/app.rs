@@ -6,7 +6,7 @@ use ratatui::style::Style;
 
 use crate::view;
 
-const HELP: &str = "Ctrl+S Save   Ctrl+Q Quit";
+const HELP: &str = "Ctrl+S Save   Ctrl+Q Quit   Ctrl+Z Undo   Ctrl+Y Redo";
 /// Status bar and message line.
 const BOTTOM_ROWS: u16 = 2;
 
@@ -44,6 +44,8 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('s') => self.save(),
+                KeyCode::Char('z') => self.buffer.undo(),
+                KeyCode::Char('y') => self.buffer.redo(),
                 KeyCode::Char('q') => self.quit(quit_armed),
                 _ => {}
             }
@@ -325,6 +327,16 @@ mod tests {
         let mut app = app("");
         ctrl(&mut app, 's');
         assert!(screen(&mut app, 80, 4).0[3].contains("Save failed"));
+    }
+
+    #[test]
+    fn ctrl_z_undoes_and_ctrl_y_redoes() {
+        let mut app = app("");
+        press(&mut app, KeyCode::Char('a'));
+        ctrl(&mut app, 'z');
+        assert_eq!(app.buffer.text(), "");
+        ctrl(&mut app, 'y');
+        assert_eq!(app.buffer.text(), "a");
     }
 
     #[test]

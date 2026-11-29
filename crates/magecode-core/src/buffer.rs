@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use ropey::Rope;
 
+use crate::history::{History, Kind, Step};
+
 /// A text file being edited, together with its cursor.
 pub struct Buffer {
     rope: Rope,
@@ -14,7 +16,9 @@ pub struct Buffer {
     cursor: usize,
     /// Column that up/down try to return to after passing shorter lines.
     wanted_col: Option<usize>,
-    modified: bool,
+    history: History,
+    /// The history's id for the text as it is on disk.
+    saved_id: u64,
 }
 
 impl Buffer {
@@ -24,7 +28,8 @@ impl Buffer {
             path: None,
             cursor: 0,
             wanted_col: None,
-            modified: false,
+            history: History::default(),
+            saved_id: 0,
         }
     }
 
@@ -70,7 +75,8 @@ impl Buffer {
         temp.as_file().sync_all()?;
         temp.persist(&target)?;
 
-        self.modified = false;
+        self.history.close_step();
+        self.saved_id = self.history.current_id();
         Ok(())
     }
 
@@ -99,56 +105,59 @@ impl Buffer {
     }
 
     pub fn is_modified(&self) -> bool {
-        self.modified
+        self.history.current_id() != self.saved_id
     }
 
     pub fn insert_char(&mut self, c: char) {
-        self.insert(c.encode_utf8(&mut [0; 4]));
+        self.insert(c.encode_utf8(&mut [0; 4]), Kind::Typing);
     }
 
     /// Inserts pasted text, converted to this file's line endings.
     pub fn insert_text(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.insert(&text.replace('\n', self.line_ending()));
+        self.insert(&text.replace('\n', self.line_ending()), Kind::Other);
     }
 
     pub fn insert_newline(&mut self) {
-        self.insert(self.line_ending());
+        self.insert(self.line_ending(), Kind::Other);
     }
 
     pub fn backspace(&mut self) {
-        let end = self.cursor;
-        self.move_left();
-        self.remove(self.cursor, end);
+        let start = self.position_left();
+        self.replace(start, self.cursor, "", Kind::Backspace);
     }
 
     pub fn delete(&mut self) {
-        let start = self.cursor;
-        self.move_right();
-        let end = self.cursor;
-        self.cursor = start;
-        self.remove(start, end);
+        let end = self.position_right();
+        self.replace(self.cursor, end, "", Kind::Delete);
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(step) = self.history.undo() {
+            let end = step.at + step.inserted.chars().count();
+            self.rope.remove(step.at..end);
+            self.rope.insert(step.at, &step.removed);
+            self.cursor = step.cursor_before;
+            self.wanted_col = None;
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(step) = self.history.redo() {
+            let end = step.at + step.removed.chars().count();
+            self.rope.remove(step.at..end);
+            self.rope.insert(step.at, &step.inserted);
+            self.cursor = step.cursor_after;
+            self.wanted_col = None;
+        }
     }
 
     pub fn move_left(&mut self) {
-        let (line, col) = self.cursor();
-        if col > 0 {
-            self.cursor -= 1;
-        } else if line > 0 {
-            // Jumps over the whole line ending, which may be two chars.
-            self.cursor = self.line_end(line - 1);
-        }
-        self.wanted_col = None;
+        self.jump_to(self.position_left());
     }
 
     pub fn move_right(&mut self) {
-        let (line, _) = self.cursor();
-        if self.cursor < self.line_end(line) {
-            self.cursor += 1;
-        } else if line + 1 < self.line_count() {
-            self.cursor = self.rope.line_to_char(line + 1);
-        }
-        self.wanted_col = None;
+        self.jump_to(self.position_right());
     }
 
     pub fn move_up(&mut self) {
@@ -167,20 +176,49 @@ impl Buffer {
 
     pub fn move_home(&mut self) {
         let (line, _) = self.cursor();
-        self.cursor = self.rope.line_to_char(line);
-        self.wanted_col = None;
+        self.jump_to(self.rope.line_to_char(line));
     }
 
     pub fn move_end(&mut self) {
         let (line, _) = self.cursor();
-        self.cursor = self.line_end(line);
+        self.jump_to(self.line_end(line));
+    }
+
+    /// A cursor movement other than up or down.
+    fn jump_to(&mut self, position: usize) {
+        self.cursor = position;
         self.wanted_col = None;
+        self.history.close_step();
+    }
+
+    fn position_left(&self) -> usize {
+        let (line, col) = self.cursor();
+        if col > 0 {
+            self.cursor - 1
+        } else if line > 0 {
+            // Jumps over the whole line ending, which may be two chars.
+            self.line_end(line - 1)
+        } else {
+            self.cursor
+        }
+    }
+
+    fn position_right(&self) -> usize {
+        let (line, _) = self.cursor();
+        if self.cursor < self.line_end(line) {
+            self.cursor + 1
+        } else if line + 1 < self.line_count() {
+            self.rope.line_to_char(line + 1)
+        } else {
+            self.cursor
+        }
     }
 
     fn move_to_line(&mut self, line: usize) {
         let col = *self.wanted_col.get_or_insert(self.cursor().1);
         let start = self.rope.line_to_char(line);
         self.cursor = (start + col).min(self.line_end(line));
+        self.history.close_step();
     }
 
     /// Position just before the line ending of `line`.
@@ -209,21 +247,30 @@ impl Buffer {
         }
     }
 
-    fn insert(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        self.rope.insert(self.cursor, text);
-        self.cursor += text.chars().count();
-        self.wanted_col = None;
-        self.modified = true;
+    fn insert(&mut self, text: &str, kind: Kind) {
+        self.replace(self.cursor, self.cursor, text, kind);
     }
 
-    fn remove(&mut self, start: usize, end: usize) {
-        if start < end {
-            self.rope.remove(start..end);
-            self.modified = true;
+    /// The only way the text changes, apart from undo and redo. Leaves the
+    /// cursor after the new text.
+    fn replace(&mut self, start: usize, end: usize, text: &str, kind: Kind) {
+        if start == end && text.is_empty() {
+            return;
         }
+        let removed = self.rope.slice(start..end).to_string();
+        self.rope.remove(start..end);
+        self.rope.insert(start, text);
+        let cursor_before = self.cursor;
+        self.cursor = start + text.chars().count();
+        self.wanted_col = None;
+        self.history.record(Step {
+            at: start,
+            removed,
+            inserted: text.to_string(),
+            cursor_before,
+            cursor_after: self.cursor,
+            kind,
+        });
     }
 }
 
@@ -331,6 +378,111 @@ mod tests {
         b.insert_text("a\rb\r\nc");
         assert_eq!(b.text(), "a\nb\nc");
         assert_eq!(b.cursor(), (2, 1));
+    }
+
+    fn type_str(b: &mut Buffer, text: &str) {
+        text.chars().for_each(|c| b.insert_char(c));
+    }
+
+    #[test]
+    fn undo_removes_typing_a_word_at_a_time() {
+        let mut b = Buffer::from_text("");
+        type_str(&mut b, "one two");
+        b.undo();
+        assert_eq!(b.text(), "one ");
+        assert_eq!(b.cursor(), (0, 4));
+        b.undo();
+        assert_eq!(b.text(), "");
+    }
+
+    #[test]
+    fn redo_restores_text_and_cursor() {
+        let mut b = Buffer::from_text("");
+        type_str(&mut b, "hi");
+        b.undo();
+        b.redo();
+        assert_eq!(b.text(), "hi");
+        assert_eq!(b.cursor(), (0, 2));
+    }
+
+    #[test]
+    fn moving_the_cursor_starts_a_new_undo_step() {
+        let mut b = Buffer::from_text("");
+        type_str(&mut b, "ab");
+        b.move_left();
+        b.insert_char('x');
+        b.undo();
+        assert_eq!(b.text(), "ab");
+        assert_eq!(b.cursor(), (0, 1));
+    }
+
+    #[test]
+    fn a_run_of_backspaces_or_deletes_is_one_step() {
+        let mut b = at("abcdef", 0, 3);
+        b.backspace();
+        b.backspace();
+        b.undo();
+        assert_eq!(b.text(), "abcdef");
+        assert_eq!(b.cursor(), (0, 3));
+        b.delete();
+        b.delete();
+        b.undo();
+        assert_eq!(b.text(), "abcdef");
+        assert_eq!(b.cursor(), (0, 3));
+    }
+
+    #[test]
+    fn newlines_and_pastes_are_their_own_steps() {
+        let mut b = Buffer::from_text("");
+        b.insert_char('a');
+        b.insert_newline();
+        b.insert_text("pasted");
+        b.insert_char('z');
+        b.undo();
+        assert_eq!(b.text(), "a\npasted");
+        b.undo();
+        assert_eq!(b.text(), "a\n");
+        b.undo();
+        assert_eq!(b.text(), "a");
+    }
+
+    #[test]
+    fn a_new_edit_discards_the_redo_history() {
+        let mut b = Buffer::from_text("");
+        b.insert_char('a');
+        b.undo();
+        b.insert_char('b');
+        b.redo();
+        assert_eq!(b.text(), "b");
+    }
+
+    #[test]
+    fn undo_and_redo_on_empty_history_do_nothing() {
+        let mut b = Buffer::from_text("x");
+        b.undo();
+        b.redo();
+        assert_eq!(b.text(), "x");
+        assert!(!b.is_modified());
+    }
+
+    #[test]
+    fn modified_follows_the_saved_state_through_undo_and_redo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = Buffer::open(&dir.path().join("f")).unwrap();
+        type_str(&mut b, "ab");
+        b.save().unwrap();
+        b.insert_char('c');
+        // Saving ends the step, so this only takes back what came after.
+        b.undo();
+        assert_eq!(b.text(), "ab");
+        assert!(!b.is_modified());
+        b.undo();
+        assert!(b.is_modified());
+        b.redo();
+        assert!(!b.is_modified());
+        b.undo();
+        b.insert_char('q');
+        assert!(b.is_modified());
     }
 
     #[test]
