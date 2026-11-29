@@ -920,7 +920,7 @@ mod tests {
         let shown = whole_screen(&mut app, 100, 80);
         for expected in [
             "Spellbook",
-            "(o  o)",
+            "/=[o]======",
             "[no name]",
             "2 lines, CRLF line endings",
             "Spells",
@@ -992,12 +992,31 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_spellbook_leaves_out_the_picture() {
+    fn a_wide_spellbook_puts_the_picture_beside_the_text() {
         let mut app = app("");
         ctrl(&mut app, 'g');
-        let shown = whole_screen(&mut app, 50, 30);
-        assert!(!shown.contains("(o  o)"), "{shown}");
-        assert!(shown.contains("[no name]"), "{shown}");
+        let shown = whole_screen(&mut app, 82, 30);
+        let beside = shown.lines().find(|l| l.contains("/=[o]======")).unwrap();
+        assert!(
+            beside.contains("2 lines")
+                || beside.contains("1 line")
+                || beside.contains("changes")
+                || beside.contains("Spells")
+                || beside.contains("Save"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_spellbook_puts_the_picture_above_the_text() {
+        let mut app = app("");
+        ctrl(&mut app, 'g');
+        for width in [80, 50] {
+            let shown = whole_screen(&mut app, width, 30);
+            let row_of = |wanted: &str| shown.lines().position(|l| l.contains(wanted));
+            let picture = row_of("/=[o]======").expect(&shown);
+            assert!(picture < row_of("[no name]").expect(&shown), "{shown}");
+        }
         for (width, height) in [(1, 1), (5, 3), (80, 4)] {
             screen(&mut app, width, height);
         }

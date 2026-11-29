@@ -11,23 +11,19 @@ use ratatui::style::Style;
 use crate::{popup, view};
 
 const MAGE: &str = r"
-            .       *
-     *     /\
-          /  \       (@)
-         / *  \       |
-        /    . \      |
-       /  .  *  \     |
-    __/__________\__  |
-         (o  o)       |
-       __/ <> \__    /|
-      /  \vvvv/  \__/ |
-     /    \vv/    \_  |
-    /  |   \/   |     |
-   /___|________|___  |
-       /_/    \_\     |
+            ,
+     *     /|
+          / /
+         / (     .
+        /    \
+   .   /  *   \
+      /     [#]\
+     /=[o]======\_
+ _.-'   ,   `    `-._
+(__.---._____.----__)
 ";
 /// The picture's columns, including the gap after it.
-const MAGE_WIDTH: u16 = 28;
+const MAGE_WIDTH: u16 = 24;
 /// The text needs this much room before the picture is shown next to it.
 const TEXT_WIDTH: u16 = 56;
 
@@ -80,6 +76,7 @@ impl Spellbook {
         let screen = frame.buffer_mut();
         let inside = popup::frame(screen, area, "Spellbook  (Esc closes, arrows scroll)");
         let mut text_area = inside;
+        let mut lines = contents(facts);
         if inside.width >= MAGE_WIDTH + TEXT_WIDTH {
             let picture = Rect::new(inside.x, inside.y, MAGE_WIDTH, inside.height);
             for (row, art) in (0..).zip(MAGE.lines()) {
@@ -87,9 +84,12 @@ impl Spellbook {
             }
             text_area.x += MAGE_WIDTH;
             text_area.width -= MAGE_WIDTH;
+        } else {
+            // No room beside the text, so the picture scrolls along above it.
+            let picture = MAGE.lines().chain([""]);
+            lines.splice(0..0, picture.map(|art| (art.to_string(), false)));
         }
 
-        let lines = contents(facts);
         let height = usize::from(text_area.height);
         // Only drawing knows the height, so the end is enforced here.
         self.scroll = self.scroll.min(lines.len().saturating_sub(height));
