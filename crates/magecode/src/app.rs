@@ -6,13 +6,17 @@ use ratatui::style::Style;
 
 use crate::view;
 
-const HELP: &str = "Ctrl+Q Quit";
+const HELP: &str = "Ctrl+S Save   Ctrl+Q Quit";
 /// Status bar and message line.
 const BOTTOM_ROWS: u16 = 2;
 
 pub struct App {
     pub buffer: Buffer,
     pub should_quit: bool,
+    /// Replaces the key help until the next key press.
+    message: Option<String>,
+    /// Set after Ctrl+Q on unsaved changes; a second Ctrl+Q then quits.
+    quit_armed: bool,
     /// First visible line and first visible screen column.
     scroll_line: usize,
     scroll_col: usize,
@@ -25,6 +29,8 @@ impl App {
         App {
             buffer,
             should_quit: false,
+            message: None,
+            quit_armed: false,
             scroll_line: 0,
             scroll_col: 0,
             page_height: 1,
@@ -32,9 +38,14 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        let quit_armed = std::mem::take(&mut self.quit_armed);
+        self.message = None;
+
         if key.modifiers.contains(KeyModifiers::CONTROL) {
-            if key.code == KeyCode::Char('q') {
-                self.should_quit = true;
+            match key.code {
+                KeyCode::Char('s') => self.save(),
+                KeyCode::Char('q') => self.quit(quit_armed),
+                _ => {}
             }
             return;
         }
@@ -44,6 +55,11 @@ impl App {
 
         let buffer = &mut self.buffer;
         match key.code {
+            KeyCode::Char(c) => buffer.insert_char(c),
+            KeyCode::Tab => buffer.insert_char('\t'),
+            KeyCode::Enter => buffer.insert_newline(),
+            KeyCode::Backspace => buffer.backspace(),
+            KeyCode::Delete => buffer.delete(),
             KeyCode::Left => buffer.move_left(),
             KeyCode::Right => buffer.move_right(),
             KeyCode::Up => buffer.move_up(),
@@ -54,6 +70,12 @@ impl App {
             KeyCode::PageDown => (0..self.page_height).for_each(|_| buffer.move_down()),
             _ => {}
         }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        self.quit_armed = false;
+        self.message = None;
+        self.buffer.insert_text(text);
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
@@ -84,7 +106,8 @@ impl App {
                 width,
                 Style::new().reversed(),
             );
-            screen.set_stringn(0, status.y + 1, HELP, width, Style::new());
+            let message = self.message.as_deref().unwrap_or(HELP);
+            screen.set_stringn(0, status.y + 1, message, width, Style::new());
         }
 
         if text_height > 0 {
@@ -101,9 +124,31 @@ impl App {
             Some(path) => path.display().to_string(),
             None => "[no name]".to_string(),
         };
+        let modified = if self.buffer.is_modified() {
+            " [modified]"
+        } else {
+            ""
+        };
         // A file name may contain control characters too.
         let name = view::visible_part(&name, 0, name.chars().count() * 4);
-        format!(" {name}   {}:{}", line + 1, col + 1)
+        format!(" {name}{modified}   {}:{}", line + 1, col + 1)
+    }
+
+    fn save(&mut self) {
+        self.message = Some(match self.buffer.save() {
+            Ok(()) => "Saved".to_string(),
+            Err(error) => format!("Save failed: {error:#}"),
+        });
+    }
+
+    fn quit(&mut self, confirmed: bool) {
+        if confirmed || !self.buffer.is_modified() {
+            self.should_quit = true;
+        } else {
+            self.quit_armed = true;
+            self.message =
+                Some("Unsaved changes. Press Ctrl+Q again to quit without saving.".to_string());
+        }
     }
 }
 
@@ -148,6 +193,25 @@ mod tests {
         let (rows, cursor) = screen(&mut app, 60, 4);
         assert_eq!(rows[..2], ["one", "two"]);
         assert_eq!(cursor, (1, 1));
+    }
+
+    #[test]
+    fn typing_keys_changes_the_text() {
+        let mut app = app("");
+        press(&mut app, KeyCode::Char('h'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.buffer.text(), "hI\n\t");
+    }
+
+    #[test]
+    fn unknown_ctrl_shortcuts_do_not_type_letters() {
+        let mut app = app("");
+        ctrl(&mut app, 'k');
+        assert_eq!(app.buffer.text(), "");
     }
 
     #[test]
@@ -201,10 +265,54 @@ mod tests {
     }
 
     #[test]
+    fn status_bar_shows_modified_marker_and_key_help() {
+        let mut app = app("");
+        press(&mut app, KeyCode::Char('a'));
+        let (rows, _) = screen(&mut app, 60, 4);
+        assert!(rows[2].contains("[no name] [modified]"));
+        assert!(rows[2].contains("1:2"));
+        assert!(rows[3].contains("Ctrl+S Save"));
+        assert!(rows[3].contains("Ctrl+Q Quit"));
+    }
+
+    #[test]
     fn ctrl_q_quits_at_once_when_nothing_changed() {
         let mut app = app("x");
         ctrl(&mut app, 'q');
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn ctrl_q_asks_twice_when_there_are_unsaved_changes() {
+        let mut app = app("");
+        press(&mut app, KeyCode::Char('a'));
+        ctrl(&mut app, 'q');
+        assert!(!app.should_quit);
+        assert!(screen(&mut app, 80, 4).0[3].contains("Unsaved changes"));
+        // Any other key cancels the pending quit.
+        press(&mut app, KeyCode::Left);
+        ctrl(&mut app, 'q');
+        assert!(!app.should_quit);
+        ctrl(&mut app, 'q');
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn ctrl_s_saves_and_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        let mut app = App::new(Buffer::open(&path).unwrap());
+        press(&mut app, KeyCode::Char('a'));
+        ctrl(&mut app, 's');
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a");
+        assert!(screen(&mut app, 80, 4).0[3].contains("Saved"));
+    }
+
+    #[test]
+    fn a_failed_save_is_shown_instead_of_crashing() {
+        let mut app = app("");
+        ctrl(&mut app, 's');
+        assert!(screen(&mut app, 80, 4).0[3].contains("Save failed"));
     }
 
     #[test]

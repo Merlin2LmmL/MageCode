@@ -623,6 +623,7 @@ dependencies = [
  "anyhow",
  "magecode-core",
  "ratatui",
+ "tempfile",
  "unicode-width",
 ]
 
