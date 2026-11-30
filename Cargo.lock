@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "magecode"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -751,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "magecode-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ropey",
